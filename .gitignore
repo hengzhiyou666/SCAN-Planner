@@ -5,6 +5,8 @@
 /devel/
 /.colcon/
 /compile_commands.json
+/src/dog3_vendor/
+/deploy/dog3/wheels/
 
 # ROS runtime state
 /.ros/

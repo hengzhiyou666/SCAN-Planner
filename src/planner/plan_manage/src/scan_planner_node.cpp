@@ -2,7 +2,7 @@
 #include <exception>
 
 #include <rclcpp/rclcpp.hpp>
-#include <plan_manage/scan_replan_fsm.h>
+#include <plan_manage/class1_scanplanner_flow.h>
 
 int main(int argc, char **argv)
 {
@@ -11,7 +11,7 @@ int main(int argc, char **argv)
 
   try
   {
-    scan_planner::SCANReplanFSM planner;
+    codegroup_scanplanner::class1_scanplanner_flow planner;
     planner.init(node.get());
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);

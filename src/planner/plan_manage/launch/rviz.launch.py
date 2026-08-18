@@ -10,7 +10,7 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    config = os.path.join(get_package_share_directory("scan_planner"), "rviz", "default.rviz")
+    config = os.path.join(get_package_share_directory("scan_planner"), "rviz", "mode3.rviz")
     return LaunchDescription(
         [
             DeclareLaunchArgument("use_sim_time", default_value="false"),

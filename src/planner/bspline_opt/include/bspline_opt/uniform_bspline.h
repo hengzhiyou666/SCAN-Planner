@@ -7,7 +7,7 @@
 
 using namespace std;
 
-namespace scan_planner
+namespace codegroup_scanplanner
 {
   // An implementation of non-uniform B-spline with different dimensions
   // It also represents uniform B-spline which is a special case of non-uniform
@@ -60,6 +60,37 @@ namespace scan_planner
                                       const vector<Eigen::Vector3d> &start_end_derivative,
                                       Eigen::MatrixXd &ctrl_pts);
 
+    /**
+     * @brief 生成严格经过全部离散点的三次均匀 B 样条控制点。
+     *
+     * 位置方程和起终点速度方程组成方阵，因此与上方兼顾位置、速度、
+     * 加速度的最小二乘接口不同：本接口优先保证每个 point_set 点在对应
+     * 节点时刻被曲线精确经过。避障规划用它把 A* 安全锚点变成初始曲线
+     * 的确定性约束；起点加速度仍可由调用方随后重建前三个控制点。
+     *
+     * @return true 方程可解，且生成控制点通过有限值和残差检查。
+     */
+    static bool parameterizeToBsplineExactPoints(
+        const double &ts, const vector<Eigen::Vector3d> &point_set,
+        const Eigen::Vector3d &start_velocity,
+        const Eigen::Vector3d &end_velocity, Eigen::MatrixXd &ctrl_pts);
+
+    /**
+     * @brief 用约束最小二乘生成仅严格经过指定节点的三次均匀 B 样条。
+     *
+     * 所有 point_set 位置和起终点速度、加速度都进入最小二乘软目标；
+     * exact_point_indices 对应的节点位置作为硬等式。当
+     * enforce_exact_start_boundary=true 时，起点位置、速度和加速度
+     * 也作为硬等式直接纳入同一 KKT 系统，不再在求解后覆盖控制点。
+     *
+     * @return true KKT 系统满秩、解为有限值，且所有硬约束残差通过检查。
+     */
+    static bool parameterizeToBsplineWithExactPointConstraints(
+        const double &ts, const vector<Eigen::Vector3d> &point_set,
+        const vector<Eigen::Vector3d> &start_end_derivative,
+        const vector<int> &exact_point_indices,
+        bool enforce_exact_start_boundary, Eigen::MatrixXd &ctrl_pts);
+
     /* check feasibility, adjust time */
 
     void setPhysicalLimits(const double &vel, const double &acc, const double &tolerance);
@@ -76,5 +107,5 @@ namespace scan_planner
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   };
-} // namespace scan_planner
+} // namespace codegroup_scanplanner
 #endif

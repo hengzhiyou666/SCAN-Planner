@@ -1,11 +1,185 @@
 #include "plan_env/grid_map.h"
+#include "plan_env/double_cylinder_geometry.h"
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <iterator>
 #include <limits>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
 namespace
 {
+struct EnvelopeOffsetKey
+{
+  std::array<std::int64_t, 7> values{};
+
+  bool operator==(const EnvelopeOffsetKey& other) const
+  {
+    return values == other.values;
+  }
+};
+
+struct EnvelopeOffsetKeyHash
+{
+  std::size_t operator()(const EnvelopeOffsetKey& key) const
+  {
+    std::size_t seed = 0;
+    for (const auto value : key.values)
+    {
+      seed ^= std::hash<std::int64_t>{}(value) + 0x9e3779b9U +
+              (seed << 6U) + (seed >> 2U);
+    }
+    return seed;
+  }
+};
+
+struct CachedEnvelopeOffsets
+{
+  bool valid{false};
+  std::vector<Eigen::Vector3i> offsets;
+};
+
+bool voxelIndexLess(const Eigen::Vector3i& lhs, const Eigen::Vector3i& rhs)
+{
+  if (lhs.x() != rhs.x())
+    return lhs.x() < rhs.x();
+  if (lhs.y() != rhs.y())
+    return lhs.y() < rhs.y();
+  return lhs.z() < rhs.z();
+}
+
+bool voxelIndexEqual(const Eigen::Vector3i& lhs, const Eigen::Vector3i& rhs)
+{
+  return lhs.x() == rhs.x() && lhs.y() == rhs.y() && lhs.z() == rhs.z();
+}
+
+void sortAndUniqueVoxelIndices(std::vector<Eigen::Vector3i>* indices)
+{
+  if (!indices)
+    return;
+  std::sort(indices->begin(), indices->end(), voxelIndexLess);
+  indices->erase(
+      std::unique(indices->begin(), indices->end(), voxelIndexEqual),
+      indices->end());
+}
+
+const CachedEnvelopeOffsets& getCachedEnvelopeOffsets(
+    const Eigen::Vector3d& center,
+    const double horizontal_radius,
+    const double down_height,
+    const double up_height,
+    const double voxel_resolution)
+{
+  constexpr double kKeyScale = 1e9;
+  constexpr long long kMaximumCandidateVoxelCount = 5000000;
+  constexpr std::size_t kMaximumCacheEntries = 64;
+  static thread_local std::unordered_map<
+      EnvelopeOffsetKey, CachedEnvelopeOffsets, EnvelopeOffsetKeyHash> cache;
+
+  const Eigen::Array3d base_index =
+      (center.array() / voxel_resolution).floor();
+  const Eigen::Array3d phase =
+      center.array() - base_index * voxel_resolution;
+  const double maximum_key_value =
+      static_cast<double>(std::numeric_limits<std::int64_t>::max()) /
+      kKeyScale;
+  const std::array<double, 7> key_inputs{
+      voxel_resolution, horizontal_radius, down_height, up_height,
+      phase.x(), phase.y(), phase.z()};
+  static thread_local const CachedEnvelopeOffsets invalid_offsets;
+  for (const double value : key_inputs)
+  {
+    if (!std::isfinite(value) || std::abs(value) > maximum_key_value)
+      return invalid_offsets;
+  }
+  const auto quantize = [](const double value) {
+    return static_cast<std::int64_t>(std::llround(value * kKeyScale));
+  };
+  EnvelopeOffsetKey key;
+  key.values = {quantize(voxel_resolution), quantize(horizontal_radius),
+                quantize(down_height), quantize(up_height),
+                quantize(phase.x()), quantize(phase.y()),
+                quantize(phase.z())};
+  const auto existing = cache.find(key);
+  if (existing != cache.end())
+    return existing->second;
+
+  if (cache.size() >= kMaximumCacheEntries)
+    cache.clear();
+
+  CachedEnvelopeOffsets generated;
+  const Eigen::Vector3d minimum(
+      center.x() - horizontal_radius,
+      center.y() - horizontal_radius,
+      center.z() - down_height);
+  const Eigen::Vector3d maximum(
+      center.x() + horizontal_radius,
+      center.y() + horizontal_radius,
+      center.z() + up_height);
+  Eigen::Vector3i first_offset;
+  Eigen::Vector3i last_offset;
+  long long candidate_count = 1;
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    const double first = std::floor(minimum(axis) / voxel_resolution) -
+                         base_index(axis);
+    const double last = std::floor(maximum(axis) / voxel_resolution) -
+                        base_index(axis);
+    if (!std::isfinite(first) || !std::isfinite(last) ||
+        first < static_cast<double>(std::numeric_limits<int>::min()) ||
+        last > static_cast<double>(std::numeric_limits<int>::max()) ||
+        last < first)
+    {
+      return cache.emplace(key, std::move(generated)).first->second;
+    }
+    first_offset(axis) = static_cast<int>(first);
+    last_offset(axis) = static_cast<int>(last);
+    const long long span = static_cast<long long>(last_offset(axis)) -
+                           static_cast<long long>(first_offset(axis)) + 1;
+    if (span <= 0 || candidate_count > kMaximumCandidateVoxelCount / span)
+      return cache.emplace(key, std::move(generated)).first->second;
+    candidate_count *= span;
+  }
+
+  generated.offsets.reserve(static_cast<std::size_t>(candidate_count));
+  const double radius_squared = horizontal_radius * horizontal_radius;
+  for (long long dx = first_offset.x(); dx <= last_offset.x(); ++dx)
+  {
+    const double voxel_min_x =
+        (base_index.x() + static_cast<double>(dx)) * voxel_resolution;
+    const double closest_x =
+        std::clamp(center.x(), voxel_min_x, voxel_min_x + voxel_resolution);
+    const double delta_x = closest_x - center.x();
+    for (long long dy = first_offset.y(); dy <= last_offset.y(); ++dy)
+    {
+      const double voxel_min_y =
+          (base_index.y() + static_cast<double>(dy)) * voxel_resolution;
+      const double closest_y = std::clamp(
+          center.y(), voxel_min_y, voxel_min_y + voxel_resolution);
+      const double delta_y = closest_y - center.y();
+      if (delta_x * delta_x + delta_y * delta_y > radius_squared)
+        continue;
+      for (long long dz = first_offset.z(); dz <= last_offset.z(); ++dz)
+      {
+        const double voxel_min_z =
+            (base_index.z() + static_cast<double>(dz)) * voxel_resolution;
+        const double voxel_max_z = voxel_min_z + voxel_resolution;
+        if (voxel_max_z < minimum.z() || voxel_min_z > maximum.z())
+          continue;
+        generated.offsets.emplace_back(static_cast<int>(dx),
+                                       static_cast<int>(dy),
+                                       static_cast<int>(dz));
+      }
+    }
+  }
+  generated.valid = true;
+  return cache.emplace(key, std::move(generated)).first->second;
+}
+
 template <typename T>
 void load_parameter(rclcpp::Node *node, const std::string &name, T &value, const T &default_value)
 {
@@ -13,11 +187,876 @@ void load_parameter(rclcpp::Node *node, const std::string &name, T &value, const
     node->declare_parameter<T>(name, default_value);
   node->get_parameter(name, value);
 }
+
+std::chrono::nanoseconds periodFromFrequency(double frequency)
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::duration<double>(1.0 / frequency));
+}
+
+bool buildCorridorOffsets(double negative_extent, double positive_extent, double resolution,
+                          std::vector<double>& offsets)
+{
+  constexpr double kMaxOffsetCount = 1000000.0;
+  offsets.clear();
+
+  const double negative_count = std::ceil(negative_extent / resolution);
+  const double positive_count = std::ceil(positive_extent / resolution);
+  if (!std::isfinite(negative_count) || !std::isfinite(positive_count) ||
+      negative_count > kMaxOffsetCount || positive_count > kMaxOffsetCount)
+    return false;
+
+  const std::size_t negative_steps = static_cast<std::size_t>(negative_count);
+  const std::size_t positive_steps = static_cast<std::size_t>(positive_count);
+  offsets.reserve(negative_steps + positive_steps + 1);
+
+  for (std::size_t step = negative_steps; step > 0; --step)
+    offsets.push_back(-negative_extent * static_cast<double>(step) /
+                      static_cast<double>(negative_steps));
+
+  offsets.push_back(0.0);
+
+  for (std::size_t step = 1; step <= positive_steps; ++step)
+    offsets.push_back(positive_extent * static_cast<double>(step) /
+                      static_cast<double>(positive_steps));
+
+  return true;
+}
+
+const char* rawVoxelStateName(class4_GridMap3D::RawVoxelState state)
+{
+  switch (state)
+  {
+    case class4_GridMap3D::RawVoxelState::FREE:
+      return "free";
+    case class4_GridMap3D::RawVoxelState::OCCUPIED:
+      return "occupied";
+    case class4_GridMap3D::RawVoxelState::UNKNOWN:
+      return "unknown";
+    case class4_GridMap3D::RawVoxelState::OUTSIDE:
+      return "outside";
+  }
+  return "invalid";
+}
 }  // namespace
 
-void GridMap::initMap(rclcpp::Node *node)
+class4_GridMap3D::DirectCorridorCrossSectionResult
+class4_GridMap3D::checkRawOccupiedSphere(
+    const Eigen::Vector3d& center, const double radius) const
+{
+  DirectCorridorCrossSectionResult result;
+  if (!center.allFinite() || !std::isfinite(radius) || radius < 0.0 ||
+      !std::isfinite(mp_.resolution_) || mp_.resolution_ <= 0.0)
+    return result;
+
+  const Eigen::Vector3d minimum = center - Eigen::Vector3d::Constant(radius);
+  const Eigen::Vector3d maximum = center + Eigen::Vector3d::Constant(radius);
+
+  // 近障保护只回答“已知地图中，球内是否存在实际占据体素”。球心位于
+  // ground_height以下、球体部分越出地图、UNKNOWN或地图外空间都不等价于
+  // 障碍物；仅检查球体与当前有效地图、地面以上空间的交集。
+  Eigen::Vector3d clipped_minimum = minimum.cwiseMax(mp_.map_min_boundary_);
+  clipped_minimum.z() = std::max(clipped_minimum.z(), mp_.ground_height_);
+  Eigen::Vector3d clipped_maximum = maximum.cwiseMin(mp_.map_max_boundary_);
+  constexpr double kUpperBoundaryEpsilon = 1e-9;
+  clipped_maximum.array() -= kUpperBoundaryEpsilon;
+  if ((clipped_minimum.array() > clipped_maximum.array()).any())
+  {
+    result.valid = true;
+    result.clear = true;
+    result.blocked_state = RawVoxelState::FREE;
+    return result;
+  }
+
+  Eigen::Vector3i first_index;
+  Eigen::Vector3i last_index;
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    first_index(axis) =
+        static_cast<int>(std::floor(clipped_minimum(axis) / mp_.resolution_));
+    last_index(axis) =
+        static_cast<int>(std::floor(clipped_maximum(axis) / mp_.resolution_));
+    first_index(axis) = std::max(first_index(axis), mp_.map_bound_min_idx_(axis));
+    last_index(axis) = std::min(last_index(axis), mp_.map_bound_max_idx_(axis));
+  }
+
+  const double radius_squared = radius * radius;
+  for (int x = first_index.x(); x <= last_index.x(); ++x)
+  {
+    for (int y = first_index.y(); y <= last_index.y(); ++y)
+    {
+      for (int z = first_index.z(); z <= last_index.z(); ++z)
+      {
+        const Eigen::Vector3i index(x, y, z);
+        const Eigen::Vector3d voxel_minimum =
+            index.cast<double>() * mp_.resolution_;
+        const Eigen::Vector3d voxel_maximum =
+            voxel_minimum + Eigen::Vector3d::Constant(mp_.resolution_);
+        if (voxel_maximum.z() <= mp_.ground_height_)
+          continue;
+        const Eigen::Vector3d closest = center.cwiseMax(voxel_minimum)
+                                             .cwiseMin(voxel_maximum);
+        if ((closest - center).squaredNorm() > radius_squared + 1e-12)
+          continue;
+
+        const Eigen::Vector3d voxel_center =
+            voxel_minimum + Eigen::Vector3d::Constant(0.5 * mp_.resolution_);
+        const RawVoxelState state = queryRawVoxel(voxel_center);
+        if (state != RawVoxelState::OCCUPIED)
+          continue;
+
+        result.valid = true;
+        result.clear = false;
+        result.blocked_position = closest;
+        result.blocked_state = state;
+        return result;
+      }
+    }
+  }
+
+  result.valid = true;
+  result.clear = true;
+  result.blocked_state = RawVoxelState::FREE;
+  return result;
+}
+
+class4_GridMap3D::RawVoxelState class4_GridMap3D::queryRawVoxel(
+    const Eigen::Vector3d& position) const
+{
+  if (md_.occupancy_buffer_.empty() || !position.allFinite())
+    return RawVoxelState::OUTSIDE;
+
+  for (int dimension = 0; dimension < 3; ++dimension)
+  {
+    if (position(dimension) < mp_.map_min_boundary_(dimension) ||
+        position(dimension) >= mp_.map_max_boundary_(dimension))
+      return RawVoxelState::OUTSIDE;
+  }
+
+  Eigen::Vector3i index;
+  for (int dimension = 0; dimension < 3; ++dimension)
+    index(dimension) = static_cast<int>(std::floor(position(dimension) * mp_.resolution_inv_));
+
+  if ((index.array() < mp_.map_bound_min_idx_.array()).any() ||
+      (index.array() > mp_.map_bound_max_idx_.array()).any())
+    return RawVoxelState::OUTSIDE;
+
+  Eigen::Vector3i local_index;
+  for (int dimension = 0; dimension < 3; ++dimension)
+  {
+    local_index(dimension) = index(dimension) % mp_.map_voxel_num_(dimension);
+    if (local_index(dimension) < 0)
+      local_index(dimension) += mp_.map_voxel_num_(dimension);
+  }
+
+  const int address = local_index(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) +
+                      local_index(1) * mp_.map_voxel_num_(2) + local_index(2);
+  const double occupancy = md_.occupancy_buffer_[address];
+  if (!std::isfinite(occupancy))
+    return RawVoxelState::UNKNOWN;
+  if (occupancy < mp_.clamp_min_log_ - 1e-3)
+    return RawVoxelState::UNKNOWN;
+  if (occupancy > mp_.min_occupancy_log_)
+    return RawVoxelState::OCCUPIED;
+  return RawVoxelState::FREE;
+}
+
+class4_GridMap3D::DirectCorridorCrossSectionResult
+class4_GridMap3D::checkDirectCorridorCrossSection(
+    const Eigen::Vector3d& center,
+    const double yaw,
+    const DirectCorridorParams& params) const
+{
+  DirectCorridorCrossSectionResult result;
+  const bool finite_params = std::isfinite(params.left_width) &&
+                             std::isfinite(params.right_width) &&
+                             std::isfinite(params.up_height) &&
+                             std::isfinite(params.down_height) &&
+                             std::isfinite(params.resolution);
+  if (md_.occupancy_buffer_.empty() || !center.allFinite() ||
+      !std::isfinite(yaw) || !finite_params || params.left_width < 0.0 ||
+      params.right_width < 0.0 || params.up_height < 0.0 ||
+      params.down_height < 0.0 || params.resolution <= 0.0)
+  {
+    return result;
+  }
+
+  // 机器人中心本身低于地图地面时，最终getInflateOccupancy会把它视为
+  // 地图外。A*规划期必须采用同样语义；仅“机体包络伸到地面以下”的部分
+  // 才允许裁剪，不能放行一个位于地下的中心点。
+  if (center.z() < mp_.ground_height_ - 1e-9)
+  {
+    result.valid = true;
+    result.clear = false;
+    result.blocked_position = center;
+    result.blocked_state = RawVoxelState::OUTSIDE;
+    return result;
+  }
+
+  std::vector<double> lateral_offsets;
+  std::vector<double> vertical_offsets;
+  if (!buildCorridorOffsets(params.right_width, params.left_width,
+                            params.resolution, lateral_offsets) ||
+      !buildCorridorOffsets(params.down_height, params.up_height,
+                            params.resolution, vertical_offsets))
+  {
+    return result;
+  }
+
+  const Eigen::Vector3d lateral_axis(-std::sin(yaw), std::cos(yaw), 0.0);
+  for (const double lateral_offset : lateral_offsets)
+  {
+    for (const double vertical_offset : vertical_offsets)
+    {
+      Eigen::Vector3d sample = center + lateral_offset * lateral_axis;
+      sample.z() += vertical_offset;
+
+      // Match checkDirectCorridor exactly: volume below physical ground is
+      // ignored; occupied and outside voxels are always unsafe; unknown is
+      // controlled explicitly by the same parameter.
+      if (sample.z() < mp_.ground_height_)
+        continue;
+
+      const RawVoxelState state = queryRawVoxel(sample);
+      const bool blocked = state == RawVoxelState::OCCUPIED ||
+                           state == RawVoxelState::OUTSIDE ||
+                           (state == RawVoxelState::UNKNOWN &&
+                            params.unknown_is_obstacle);
+      if (!blocked)
+        continue;
+
+      result.valid = true;
+      result.clear = false;
+      result.blocked_position = sample;
+      result.blocked_state = state;
+      return result;
+    }
+  }
+
+  result.valid = true;
+  result.clear = true;
+  return result;
+}
+
+class4_GridMap3D::DirectCorridorCrossSectionResult
+class4_GridMap3D::checkDirectCorridorSafetyEnvelope(
+    const Eigen::Vector3d& center,
+    const DirectCorridorParams& params,
+    const double centerline_deviation_margin,
+    const double discretization_epsilon) const
+{
+  DirectCorridorCrossSectionResult result;
+  const bool finite_params = std::isfinite(params.left_width) &&
+                             std::isfinite(params.right_width) &&
+                             std::isfinite(params.up_height) &&
+                             std::isfinite(params.down_height) &&
+                             std::isfinite(params.resolution) &&
+                             std::isfinite(centerline_deviation_margin) &&
+                             std::isfinite(discretization_epsilon);
+  if (md_.occupancy_buffer_.empty() || !center.allFinite() ||
+      !finite_params || params.left_width < 0.0 ||
+      params.right_width < 0.0 || params.up_height < 0.0 ||
+      params.down_height < 0.0 || params.resolution <= 0.0 ||
+      centerline_deviation_margin < 0.0 || discretization_epsilon < 0.0)
+  {
+    return result;
+  }
+
+  // The final inflated-body collision query treats a robot center below the
+  // physical ground as outside the map.  Keep the A* safety envelope
+  // consistent: only the part of a body envelope extending below ground may
+  // be clipped; the center itself may not be underground.
+  if (center.z() < mp_.ground_height_ - 1e-9)
+  {
+    result.valid = true;
+    result.clear = false;
+    result.blocked_position = center;
+    result.blocked_state = RawVoxelState::OUTSIDE;
+    return result;
+  }
+
+  const double horizontal_radius =
+      std::max(params.left_width, params.right_width) +
+      centerline_deviation_margin + discretization_epsilon;
+  const double down_height = params.down_height +
+                             centerline_deviation_margin +
+                             discretization_epsilon;
+  const double up_height = params.up_height +
+                           centerline_deviation_margin +
+                           discretization_epsilon;
+  if (!std::isfinite(horizontal_radius) || !std::isfinite(down_height) ||
+      !std::isfinite(up_height))
+  {
+    return result;
+  }
+
+  const double envelope_lower_z =
+      std::max(center.z() - down_height, mp_.ground_height_);
+  const double envelope_upper_z = center.z() + up_height;
+  // The entire requested volume is below physical ground and is deliberately
+  // ignored, matching checkDirectCorridor and checkDirectCorridorCrossSection.
+  if (envelope_upper_z < mp_.ground_height_ - discretization_epsilon)
+  {
+    result.valid = true;
+    result.clear = true;
+    return result;
+  }
+
+  const double voxel_resolution = mp_.resolution_;
+  if (!std::isfinite(voxel_resolution) || voxel_resolution <= 0.0)
+    return result;
+
+  constexpr double kMaximumIndexMagnitude = 1e9;
+  Eigen::Matrix<long long, 3, 1> base_index;
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    const double index_value = std::floor(center(axis) / voxel_resolution);
+    if (!std::isfinite(index_value) ||
+        std::abs(index_value) > kMaximumIndexMagnitude)
+      return result;
+    base_index(axis) = static_cast<long long>(index_value);
+  }
+
+  const double clipped_down_height = center.z() - envelope_lower_z;
+  if (params.enabled)
+  {
+    const auto& raw_offsets = getCachedEnvelopeOffsets(
+        center, horizontal_radius, clipped_down_height, up_height,
+        voxel_resolution);
+    if (!raw_offsets.valid)
+      return result;
+    for (const auto& offset : raw_offsets.offsets)
+    {
+      const long long x_index = base_index.x() + offset.x();
+      const long long y_index = base_index.y() + offset.y();
+      const long long z_index = base_index.z() + offset.z();
+      const double voxel_min_x =
+          static_cast<double>(x_index) * voxel_resolution;
+      const double voxel_max_x = voxel_min_x + voxel_resolution;
+      const double closest_x =
+          std::clamp(center.x(), voxel_min_x, voxel_max_x);
+      const double voxel_min_y =
+          static_cast<double>(y_index) * voxel_resolution;
+      const double voxel_max_y = voxel_min_y + voxel_resolution;
+      const double closest_y =
+          std::clamp(center.y(), voxel_min_y, voxel_max_y);
+      const double voxel_min_z =
+          static_cast<double>(z_index) * voxel_resolution;
+      const double voxel_max_z = voxel_min_z + voxel_resolution;
+      if (voxel_max_z <= mp_.ground_height_)
+        continue;
+
+      // Occupancy is constant inside one raw voxel. Query its center while the
+      // cached membership list was built with exact voxel-AABB/cylinder
+      // intersection, so no voxel can hide between sampling lattices.
+      const Eigen::Vector3d voxel_center(
+          voxel_min_x + 0.5 * voxel_resolution,
+          voxel_min_y + 0.5 * voxel_resolution,
+          voxel_min_z + 0.5 * voxel_resolution);
+      const RawVoxelState state = queryRawVoxel(voxel_center);
+      const bool blocked = state == RawVoxelState::OCCUPIED ||
+                           state == RawVoxelState::OUTSIDE ||
+                           (state == RawVoxelState::UNKNOWN &&
+                            params.unknown_is_obstacle);
+      if (!blocked)
+        continue;
+
+      result.valid = true;
+      result.clear = false;
+      result.blocked_position = Eigen::Vector3d(
+          closest_x, closest_y,
+          std::clamp(voxel_center.z(), envelope_lower_z, envelope_upper_z));
+      result.blocked_state = state;
+      return result;
+    }
+  }
+
+  const double cylinder_offset = std::abs(mp_.double_cylinder_offset_);
+  const double inflate_radius = cylinder_offset +
+                                centerline_deviation_margin +
+                                discretization_epsilon;
+  if (!std::isfinite(inflate_radius))
+    return result;
+
+  const double inflate_vertical_margin =
+      centerline_deviation_margin + discretization_epsilon;
+  const double inflate_lower_z =
+      std::max(center.z() - inflate_vertical_margin, mp_.ground_height_);
+  const double inflate_upper_z = center.z() + inflate_vertical_margin;
+  if (inflate_upper_z < mp_.ground_height_)
+  {
+    result.valid = true;
+    result.clear = true;
+    return result;
+  }
+  const auto& inflate_offsets = getCachedEnvelopeOffsets(
+      center, inflate_radius, center.z() - inflate_lower_z,
+      inflate_vertical_margin, voxel_resolution);
+  if (!inflate_offsets.valid)
+    return result;
+  for (const auto& offset : inflate_offsets.offsets)
+  {
+    const long long x_index = base_index.x() + offset.x();
+    const long long y_index = base_index.y() + offset.y();
+    const long long z_index = base_index.z() + offset.z();
+    const double voxel_min_x =
+        static_cast<double>(x_index) * voxel_resolution;
+    const double voxel_max_x = voxel_min_x + voxel_resolution;
+    const double closest_x =
+        std::clamp(center.x(), voxel_min_x, voxel_max_x);
+    const double voxel_min_y =
+        static_cast<double>(y_index) * voxel_resolution;
+    const double voxel_max_y = voxel_min_y + voxel_resolution;
+    const double closest_y = std::clamp(center.y(), voxel_min_y, voxel_max_y);
+    const double voxel_min_z =
+        static_cast<double>(z_index) * voxel_resolution;
+    const double voxel_max_z = voxel_min_z + voxel_resolution;
+    if (voxel_max_z <= mp_.ground_height_)
+      continue;
+    const Eigen::Vector3d voxel_center(
+        voxel_min_x + 0.5 * voxel_resolution,
+        voxel_min_y + 0.5 * voxel_resolution,
+        voxel_min_z + 0.5 * voxel_resolution);
+    const Eigen::Matrix<long long, 3, 1> global_index(
+        x_index, y_index, z_index);
+    int inflated_occupancy = 0;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      if (global_index(axis) < mp_.map_bound_min_idx_(axis) ||
+          global_index(axis) > mp_.map_bound_max_idx_(axis))
+      {
+        inflated_occupancy = -1;
+        break;
+      }
+    }
+    if (inflated_occupancy == 0)
+    {
+      Eigen::Vector3i local_index;
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        const int voxel_count_axis = mp_.map_voxel_num_(axis);
+        int wrapped = static_cast<int>(global_index(axis) % voxel_count_axis);
+        if (wrapped < 0)
+          wrapped += voxel_count_axis;
+        local_index(axis) = wrapped;
+      }
+      const int address = local_index.x() * mp_.map_voxel_num_.y() *
+                              mp_.map_voxel_num_.z() +
+                          local_index.y() * mp_.map_voxel_num_.z() +
+                          local_index.z();
+      inflated_occupancy =
+          md_.occupancy_buffer_inflate_[address] == 0 ? 0 : 1;
+    }
+    if (inflated_occupancy == 0)
+      continue;
+
+    result.valid = true;
+    result.clear = false;
+    result.inflated_collision = true;
+    result.blocked_position = Eigen::Vector3d(
+        closest_x, closest_y,
+        std::clamp(center.z(), inflate_lower_z, inflate_upper_z));
+    result.blocked_state = inflated_occupancy < 0
+                               ? RawVoxelState::OUTSIDE
+                               : queryRawVoxel(voxel_center);
+    return result;
+  }
+
+  result.valid = true;
+  result.clear = true;
+  return result;
+}
+
+class4_GridMap3D::DirectCorridorCrossSectionResult
+class4_GridMap3D::checkOrientedInflatedBodySafetyEnvelope(
+    const Eigen::Vector3d& center,
+    const double yaw,
+    const double extra_margin) const
+{
+  return checkOrientedInflatedBodySafetyEnvelope(
+      center, yaw, extra_margin, extra_margin);
+}
+
+class4_GridMap3D::DirectCorridorCrossSectionResult
+class4_GridMap3D::checkOrientedInflatedBodySafetyEnvelope(
+    const Eigen::Vector3d& center,
+    const double yaw,
+    const double horizontal_margin,
+    const double vertical_margin) const
+{
+  DirectCorridorCrossSectionResult result;
+  const double voxel_resolution = mp_.resolution_;
+  const double cylinder_offset = std::abs(mp_.double_cylinder_offset_);
+  if (md_.occupancy_buffer_inflate_.empty() || !center.allFinite() ||
+      !std::isfinite(yaw) || !std::isfinite(horizontal_margin) ||
+      !std::isfinite(vertical_margin) || horizontal_margin < 0.0 ||
+      vertical_margin < 0.0 || !std::isfinite(voxel_resolution) ||
+      voxel_resolution <= 0.0 || !std::isfinite(cylinder_offset))
+  {
+    return result;
+  }
+
+  const auto cylinder_centers =
+      plan_env_geometry::doubleCylinderCenters(center, yaw, cylinder_offset);
+  constexpr double kMapBoundaryTolerance = 1e-4;
+  constexpr double kMaximumIndexMagnitude = 1e9;
+
+  for (const auto& cylinder_center : cylinder_centers)
+  {
+    if (!cylinder_center.allFinite())
+      return result;
+
+    // getInflateOccupancyFromBuffer uses isInMap's continuous boundary, not
+    // merely the global voxel-index bounds. Check the complete possible set of
+    // cylinder centers against that same half-open safety margin before
+    // looking up voxels, including the portion below physical ground.
+    const Eigen::Vector3d envelope_min(
+        cylinder_center.x() - horizontal_margin,
+        cylinder_center.y() - horizontal_margin,
+        cylinder_center.z() - vertical_margin);
+    const Eigen::Vector3d envelope_max(
+        cylinder_center.x() + horizontal_margin,
+        cylinder_center.y() + horizontal_margin,
+        cylinder_center.z() + vertical_margin);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      if (!std::isfinite(envelope_min(axis)) ||
+          !std::isfinite(envelope_max(axis)))
+      {
+        return result;
+      }
+      if (envelope_min(axis) <
+              mp_.map_min_boundary_(axis) + kMapBoundaryTolerance ||
+          envelope_max(axis) >
+              mp_.map_max_boundary_(axis) - kMapBoundaryTolerance)
+      {
+        result.valid = true;
+        result.clear = false;
+        result.inflated_collision = true;
+        result.blocked_position = cylinder_center;
+        result.blocked_state = RawVoxelState::OUTSIDE;
+        return result;
+      }
+    }
+
+    Eigen::Matrix<long long, 3, 1> base_index;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      const double index_value =
+          std::floor(cylinder_center(axis) / voxel_resolution);
+      if (!std::isfinite(index_value) ||
+          std::abs(index_value) > kMaximumIndexMagnitude)
+      {
+        return result;
+      }
+      base_index(axis) = static_cast<long long>(index_value);
+    }
+
+    const auto& offsets = getCachedEnvelopeOffsets(
+        cylinder_center, horizontal_margin, vertical_margin, vertical_margin,
+        voxel_resolution);
+    if (!offsets.valid)
+      return result;
+
+    for (const auto& offset : offsets.offsets)
+    {
+      const Eigen::Matrix<long long, 3, 1> global_index(
+          base_index.x() + offset.x(),
+          base_index.y() + offset.y(),
+          base_index.z() + offset.z());
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        if (global_index(axis) < mp_.map_bound_min_idx_(axis) ||
+            global_index(axis) > mp_.map_bound_max_idx_(axis))
+        {
+          result.valid = true;
+          result.clear = false;
+          result.inflated_collision = true;
+          result.blocked_position = cylinder_center;
+          result.blocked_state = RawVoxelState::OUTSIDE;
+          return result;
+        }
+      }
+
+      Eigen::Vector3i local_index;
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        const int voxel_count_axis = mp_.map_voxel_num_(axis);
+        if (voxel_count_axis <= 0)
+          return result;
+        int wrapped = static_cast<int>(global_index(axis) % voxel_count_axis);
+        if (wrapped < 0)
+          wrapped += voxel_count_axis;
+        local_index(axis) = wrapped;
+      }
+      const int address = local_index.x() * mp_.map_voxel_num_.y() *
+                              mp_.map_voxel_num_.z() +
+                          local_index.y() * mp_.map_voxel_num_.z() +
+                          local_index.z();
+      if (address < 0 ||
+          static_cast<std::size_t>(address) >=
+              md_.occupancy_buffer_inflate_.size())
+      {
+        return result;
+      }
+      if (md_.occupancy_buffer_inflate_[address] == 0)
+        continue;
+
+      const Eigen::Vector3d voxel_min =
+          global_index.cast<double>() * voxel_resolution;
+      result.valid = true;
+      result.clear = false;
+      result.inflated_collision = true;
+      result.blocked_position = Eigen::Vector3d(
+          std::clamp(cylinder_center.x(), voxel_min.x(),
+                     voxel_min.x() + voxel_resolution),
+          std::clamp(cylinder_center.y(), voxel_min.y(),
+                     voxel_min.y() + voxel_resolution),
+          std::clamp(cylinder_center.z(), voxel_min.z(),
+                     voxel_min.z() + voxel_resolution));
+      result.blocked_state = RawVoxelState::OCCUPIED;
+      return result;
+    }
+  }
+
+  result.valid = true;
+  result.clear = true;
+  return result;
+}
+
+class4_GridMap3D::DirectCorridorResult class4_GridMap3D::checkDirectCorridor(
+    const std::vector<Eigen::Vector3d>& path,
+    const DirectCorridorParams& params) const
+{
+  DirectCorridorResult result;
+  if (md_.occupancy_buffer_.empty())
+  {
+    result.message = "grid map is not initialized";
+    return result;
+  }
+
+  const bool finite_params = std::isfinite(params.left_width) &&
+                             std::isfinite(params.right_width) &&
+                             std::isfinite(params.up_height) &&
+                             std::isfinite(params.down_height) &&
+                             std::isfinite(params.resolution);
+  if (!finite_params || params.left_width < 0.0 || params.right_width < 0.0 ||
+      params.up_height < 0.0 || params.down_height < 0.0 || params.resolution <= 0.0)
+  {
+    result.message = "direct corridor parameters must be finite and non-negative, with positive resolution";
+    return result;
+  }
+
+  if (path.size() < 2)
+  {
+    result.message = "direct corridor path requires at least two points";
+    return result;
+  }
+  for (const Eigen::Vector3d& point : path)
+  {
+    if (!point.allFinite())
+    {
+      result.message = "direct corridor path contains a non-finite point";
+      return result;
+    }
+  }
+
+  std::vector<double> lateral_offsets;
+  std::vector<double> vertical_offsets;
+  if (!buildCorridorOffsets(params.right_width, params.left_width, params.resolution,
+                            lateral_offsets) ||
+      !buildCorridorOffsets(params.down_height, params.up_height, params.resolution,
+                            vertical_offsets))
+  {
+    result.message = "direct corridor cross-section requires too many samples";
+    return result;
+  }
+
+  bool sampled_segment = false;
+  std::size_t path_sample_index = 0;
+  double accumulated_path_s = 0.0;
+  bool have_previous_center = false;
+  double previous_path_s = 0.0;
+  Eigen::Vector3d previous_center = Eigen::Vector3d::Zero();
+  bool interval_open = false;
+  DirectCorridorBlockedInterval current_interval;
+
+  const auto close_interval = [&](double exit_path_s,
+                                  const Eigen::Vector3d& exit_anchor,
+                                  bool have_exit_anchor) {
+    if (!interval_open)
+      return;
+    current_interval.exit_path_s = exit_path_s;
+    current_interval.exit_anchor = exit_anchor;
+    current_interval.has_exit_anchor = have_exit_anchor;
+    result.blocked_intervals.push_back(current_interval);
+    current_interval = DirectCorridorBlockedInterval{};
+    interval_open = false;
+  };
+
+  for (std::size_t segment_index = 0; segment_index + 1 < path.size(); ++segment_index)
+  {
+    const Eigen::Vector3d delta = path[segment_index + 1] - path[segment_index];
+    const double segment_length = delta.norm();
+    if (segment_length <= 1e-9)
+      continue;
+
+    const double horizontal_length = delta.head<2>().norm();
+    sampled_segment = true;
+    // A vertical segment has no unique left direction; UnitY is a deterministic
+    // horizontal vector perpendicular to that tangent.
+    const Eigen::Vector3d lateral_axis = horizontal_length > 1e-9
+        ? Eigen::Vector3d(-delta.y() / horizontal_length, delta.x() / horizontal_length, 0.0)
+        : Eigen::Vector3d::UnitY();
+
+    const double interval_count_value = std::ceil(segment_length / params.resolution);
+    if (!std::isfinite(interval_count_value) || interval_count_value > 100000000.0)
+    {
+      result.message = "direct corridor path requires too many samples";
+      return result;
+    }
+    const std::size_t interval_count =
+        std::max<std::size_t>(1, static_cast<std::size_t>(interval_count_value));
+
+    for (std::size_t interval = 0; interval <= interval_count; ++interval)
+    {
+      const double alpha = static_cast<double>(interval) / static_cast<double>(interval_count);
+      const Eigen::Vector3d center = path[segment_index] + alpha * delta;
+
+      // 相邻折线段会重复采样同一个公共端点。跳过重复点，避免把一个连续
+      // 阻塞区间错误地切成两段，也避免path_sample_index重复增加。
+      const double center_path_s = accumulated_path_s + alpha * segment_length;
+      if (have_previous_center &&
+          std::abs(center_path_s - previous_path_s) <= 1e-9 &&
+          (center - previous_center).norm() <= 1e-9)
+      {
+        continue;
+      }
+
+      bool center_blocked = false;
+      Eigen::Vector3d first_blocked_position = Eigen::Vector3d::Zero();
+      RawVoxelState first_blocked_state = RawVoxelState::FREE;
+
+      for (double lateral_offset : lateral_offsets)
+      {
+        for (double vertical_offset : vertical_offsets)
+        {
+          Eigen::Vector3d sample = center + lateral_offset * lateral_axis;
+          sample.z() += vertical_offset;
+
+          // The occupancy map starts at ground height. Corridor volume below the
+          // physical ground is irrelevant, while every other map exit is unsafe.
+          if (sample.z() < mp_.ground_height_)
+            continue;
+
+          const RawVoxelState state = queryRawVoxel(sample);
+          const bool blocked = state == RawVoxelState::OCCUPIED ||
+                               state == RawVoxelState::OUTSIDE ||
+                               (state == RawVoxelState::UNKNOWN && params.unknown_is_obstacle);
+          if (!blocked)
+            continue;
+
+          center_blocked = true;
+          first_blocked_position = sample;
+          first_blocked_state = state;
+          break;
+        }
+        if (center_blocked)
+          break;
+      }
+
+      if (center_blocked)
+      {
+        DirectCorridorBlockedSample blocked_sample;
+        blocked_sample.path_s = center_path_s;
+        blocked_sample.path_sample_index = path_sample_index;
+        blocked_sample.center_position = center;
+        blocked_sample.blocked_position = first_blocked_position;
+        blocked_sample.blocked_state = first_blocked_state;
+
+        if (!interval_open)
+        {
+          interval_open = true;
+          current_interval = DirectCorridorBlockedInterval{};
+          current_interval.entry_path_s =
+              have_previous_center ? previous_path_s : center_path_s;
+          current_interval.entry_anchor =
+              have_previous_center ? previous_center : center;
+          current_interval.has_entry_anchor = have_previous_center;
+        }
+        current_interval.blocked_samples.push_back(blocked_sample);
+
+        if (result.path_sample_index ==
+            std::numeric_limits<std::size_t>::max())
+        {
+          result.blocked_position = first_blocked_position;
+          result.blocked_state = first_blocked_state;
+          result.path_sample_index = path_sample_index;
+        }
+      }
+      else if (interval_open)
+      {
+        close_interval(center_path_s, center, true);
+      }
+
+      have_previous_center = true;
+      previous_path_s = center_path_s;
+      previous_center = center;
+      ++path_sample_index;
+    }
+    accumulated_path_s += segment_length;
+  }
+
+  if (!sampled_segment)
+  {
+    result.message = "direct corridor path has no non-zero-length segment";
+    return result;
+  }
+
+  if (interval_open)
+    close_interval(previous_path_s, previous_center, false);
+
+  result.valid = true;
+  result.clear = result.blocked_intervals.empty();
+  if (result.clear)
+  {
+    result.message = "direct corridor is clear";
+  }
+  else
+  {
+    const auto& first = result.blocked_intervals.front().blocked_samples.front();
+    result.message = std::string("direct corridor has ") +
+                     std::to_string(result.blocked_intervals.size()) +
+                     " blocked interval(s); first is " +
+                     rawVoxelStateName(first.blocked_state);
+  }
+  return result;
+}
+
+void class4_GridMap3D::initMap(rclcpp::Node *node)
 {
   node_ = node;
+
+  load_parameter(node_, "topics.body_odom", body_pose_topic_, std::string("body_pose"));
+  load_parameter(node_, "topics.sensor_odom", sensor_pose_topic_, std::string("sensor_pose"));
+  load_parameter(node_, "topics.point_cloud", cloud_topic_, std::string("cloud"));
+  load_parameter(node_, "topics.depth_image", depth_topic_, std::string("depth"));
+  load_parameter(node_, "topics.occupancy", occupancy_topic_, std::string("grid_map/occupancy"));
+  load_parameter(node_, "topics.occupancy_inflate", occupancy_inflate_topic_,
+                 std::string("grid_map/occupancy_3d_ex"));
+  load_parameter(node_, "topics.sliding_map_bbox", sliding_map_bbox_topic_,
+                 std::string("grid_map/sliding_map_bbox"));
+  load_parameter(node_, "topics.unknown", unknown_topic_, std::string("grid_map/unknown"));
+  load_parameter(node_, "topics.depth_cloud", depth_cloud_topic_,
+                 std::string("grid_map/depth_cloud"));
+  load_parameter(node_, "topics.sensor_pose_extrinsic", sensor_pose_extrinsic_topic_,
+                 std::string("grid_map/sensor_pose_extrinsic"));
+
+  load_parameter(node_, "frames.body_odom", expected_body_odom_frame_, std::string(""));
+  load_parameter(node_, "frames.sensor_odom", expected_sensor_odom_frame_, std::string(""));
+  load_parameter(node_, "frames.point_cloud", expected_point_cloud_frame_, std::string(""));
+  load_parameter(node_, "frames.depth_image", expected_depth_frame_, std::string(""));
+  load_parameter(node_, "frames.strict_check", strict_frame_check_, false);
 
   /* get parameter */
   double x_size, y_size, z_size;
@@ -53,9 +1092,45 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.p_max", mp_.p_max_, -1.0);
   load_parameter(node_, "grid_map.p_occ", mp_.p_occ_, -1.0);
   load_parameter(node_, "grid_map.max_ray_length", mp_.max_ray_length_, -0.1);
+  load_parameter(node_, "grid_map.occupancy_frame_history_count",
+                 mp_.occupancy_frame_history_count_, 2);
+  if (mp_.occupancy_frame_history_count_ < 1)
+  {
+    RCLCPP_WARN(node_->get_logger(),
+                "[GridMap] grid_map.occupancy_frame_history_count must be >= 1; falling back to 1");
+    mp_.occupancy_frame_history_count_ = 1;
+  }
+  constexpr int kMaximumOccupancyFrameHistoryCount = 10;
+  if (mp_.occupancy_frame_history_count_ >
+      kMaximumOccupancyFrameHistoryCount)
+  {
+    RCLCPP_WARN(
+        node_->get_logger(),
+        "[GridMap] grid_map.occupancy_frame_history_count=%d is too large; clamping to %d",
+        mp_.occupancy_frame_history_count_,
+        kMaximumOccupancyFrameHistoryCount);
+    mp_.occupancy_frame_history_count_ =
+        kMaximumOccupancyFrameHistoryCount;
+  }
 
   load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
   load_parameter(node_, "grid_map.show_occ_time", mp_.show_occ_time_, false);
+  double update_frequency = 20.0;
+  double visualization_frequency = 5.0;
+  load_parameter(node_, "grid_map.update_frequency", update_frequency, 20.0);
+  load_parameter(node_, "visualization.grid_map_frequency", visualization_frequency, 5.0);
+  if (!std::isfinite(update_frequency) || update_frequency <= 0.0)
+  {
+    RCLCPP_WARN(node_->get_logger(),
+                "[GridMap] invalid grid_map.update_frequency; falling back to 20.0 Hz");
+    update_frequency = 20.0;
+  }
+  if (!std::isfinite(visualization_frequency) || visualization_frequency <= 0.0)
+  {
+    RCLCPP_WARN(node_->get_logger(),
+                "[GridMap] invalid visualization.grid_map_frequency; falling back to 5.0 Hz");
+    visualization_frequency = 5.0;
+  }
 
   load_parameter(node_, "grid_map.frame_id", mp_.frame_id_, string("world"));
   load_parameter(node_, "grid_map.sliding_map_frame_id", mp_.sliding_map_frame_id_, string("sliding_map"));
@@ -138,46 +1213,58 @@ void GridMap::initMap(rclcpp::Node *node)
   {
     depth_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>();
     depth_pose_sub_ = std::make_shared<message_filters::Subscriber<nav_msgs::msg::Odometry>>();
-    depth_sub_->subscribe(node_, "depth", rmw_qos_profile_sensor_data);
-    depth_pose_sub_->subscribe(node_, "sensor_pose", rmw_qos_profile_sensor_data);
+    depth_sub_->subscribe(node_, depth_topic_, rmw_qos_profile_sensor_data);
+    depth_pose_sub_->subscribe(node_, sensor_pose_topic_, rmw_qos_profile_sensor_data);
 
     sync_image_pose_.reset(new message_filters::Synchronizer<SyncPolicyImagePose>(
         SyncPolicyImagePose(100), *depth_sub_, *depth_pose_sub_));
     sync_image_pose_->registerCallback(
-        std::bind(&GridMap::depthPoseCallback, this, std::placeholders::_1, std::placeholders::_2));
+        std::bind(&class4_GridMap3D::depthPoseCallback, this, std::placeholders::_1, std::placeholders::_2));
   }
   else if (mp_.sensor_type_ == "lidar")
   {
     lidar_pose_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
-        "sensor_pose", rclcpp::SensorDataQoS(),
-        std::bind(&GridMap::sensorPoseCallback, this, std::placeholders::_1));
+        sensor_pose_topic_, rclcpp::SensorDataQoS(),
+        std::bind(&class4_GridMap3D::sensorPoseCallback, this, std::placeholders::_1));
     cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
-        "cloud", rclcpp::SensorDataQoS(),
-        std::bind(&GridMap::cloudCallback, this, std::placeholders::_1));
+        cloud_topic_, rclcpp::SensorDataQoS(),
+        std::bind(&class4_GridMap3D::cloudCallback, this, std::placeholders::_1));
   }
 
   sliding_map_frame_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
-      "body_pose", rclcpp::SensorDataQoS(),
-      std::bind(&GridMap::slidingMapFrameCallback, this, std::placeholders::_1));
+      body_pose_topic_, rclcpp::SensorDataQoS(),
+      std::bind(&class4_GridMap3D::slidingMapFrameCallback, this, std::placeholders::_1));
 
-  occ_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
-                                        std::bind(&GridMap::updateOccupancyCallback, this));
-  vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
-                                        std::bind(&GridMap::visCallback, this));
+  occ_timer_ = node_->create_wall_timer(periodFromFrequency(update_frequency),
+                                        std::bind(&class4_GridMap3D::updateOccupancyCallback, this));
+  vis_timer_ = node_->create_wall_timer(periodFromFrequency(visualization_frequency),
+                                        std::bind(&class4_GridMap3D::visCallback, this));
+  RCLCPP_INFO(node_->get_logger(), "[GridMap] timing: update=%.2f Hz, visualization=%.2f Hz",
+              update_frequency, visualization_frequency);
+  RCLCPP_INFO(node_->get_logger(),
+              "[GridMap] occupancy source: union of the most recent %d point-cloud frame(s)",
+              mp_.occupancy_frame_history_count_);
 
-  map_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy", rclcpp::SensorDataQoS());
-  map_inf_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy_inflate", rclcpp::SensorDataQoS());
-  sliding_map_bbox_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("grid_map/sliding_map_bbox", 10);
+  const auto visualization_cloud_qos = rclcpp::QoS(rclcpp::KeepLast(5)).reliable().durability_volatile();
+  map_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(occupancy_topic_, visualization_cloud_qos);
+  map_inf_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(occupancy_inflate_topic_, visualization_cloud_qos);
+  sliding_map_bbox_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(sliding_map_bbox_topic_, 10);
 
-  unknown_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/unknown", rclcpp::SensorDataQoS());
-  depth_cloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/depth_cloud", rclcpp::SensorDataQoS());
-  extrinsic_pose_pub_ = node_->create_publisher<nav_msgs::msg::Odometry>("grid_map/sensor_pose_extrinsic", 10);
+  unknown_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(unknown_topic_, rclcpp::SensorDataQoS());
+  depth_cloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(depth_cloud_topic_, rclcpp::SensorDataQoS());
+  extrinsic_pose_pub_ = node_->create_publisher<nav_msgs::msg::Odometry>(sensor_pose_extrinsic_topic_, 10);
+
+  RCLCPP_INFO(node_->get_logger(), "GridMap inputs: body_odom=%s, sensor_odom=%s, sensor=%s, planning_frame=%s",
+              body_pose_topic_.c_str(), sensor_pose_topic_.c_str(),
+              (mp_.sensor_type_ == "lidar" ? cloud_topic_ : depth_topic_).c_str(),
+              mp_.frame_id_.c_str());
 
   md_.occ_need_update_ = false;
   md_.use_cloud_update_ = false;
   md_.has_first_depth_ = false;
   md_.has_ray_pose_ = false;
   md_.has_cloud_ = false;
+  md_.has_first_occupancy_update_ = false;
   md_.image_cnt_ = 0;
   md_.ray_pos_.setZero();
   md_.sliding_map_frame_pos_.setZero();
@@ -195,7 +1282,19 @@ void GridMap::initMap(rclcpp::Node *node)
   // eng_ = default_random_engine(rd());
 }
 
-void GridMap::updateMapBoundaryFromIndex()
+bool class4_GridMap3D::validateFrame(const std::string &actual_frame, const std::string &expected_frame,
+                            const char *input_name) const
+{
+  if (expected_frame.empty() || actual_frame == expected_frame)
+    return true;
+
+  RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                       "[GridMap] %s frame mismatch: expected '%s', received '%s'",
+                       input_name, expected_frame.c_str(), actual_frame.c_str());
+  return !strict_frame_check_;
+}
+
+void class4_GridMap3D::updateMapBoundaryFromIndex()
 {
   mp_.map_bound_min_idx_ = mp_.map_origin_idx_ - mp_.map_voxel_num_ / 2;
   mp_.map_bound_max_idx_ = mp_.map_bound_min_idx_ + mp_.map_voxel_num_ - Eigen::Vector3i::Ones();
@@ -205,7 +1304,7 @@ void GridMap::updateMapBoundaryFromIndex()
   mp_.map_origin_ = mp_.map_min_boundary_;
 }
 
-void GridMap::rebuildInflationOffsets()
+void class4_GridMap3D::rebuildInflationOffsets()
 {
   const double double_radius = std::max(0.0, mp_.double_cylinder_radius_);
   const int inf_step_xy = ceil(double_radius / mp_.resolution_);
@@ -225,7 +1324,7 @@ void GridMap::rebuildInflationOffsets()
     }
 }
 
-void GridMap::resetAllMapData()
+void class4_GridMap3D::resetAllMapData()
 {
   std::fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_ - mp_.unknown_flag_);
   std::fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0);
@@ -238,7 +1337,75 @@ void GridMap::resetAllMapData()
   std::swap(md_.cache_voxel_, empty);
 }
 
-void GridMap::hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const
+void class4_GridMap3D::clearRecentOccupancyHistory()
+{
+  md_.recent_occupied_frames_.clear();
+  md_.recent_occupied_union_.clear();
+}
+
+void class4_GridMap3D::updateRecentOccupancyFrame(
+    const std::vector<Eigen::Vector3d>& occupied_points)
+{
+  std::vector<Eigen::Vector3i> frame_voxels;
+  frame_voxels.reserve(occupied_points.size());
+  for (const auto& point : occupied_points)
+  {
+    if (!point.allFinite() || !isInMap(point))
+      continue;
+    Eigen::Vector3i index;
+    posToIndex(point, index);
+    frame_voxels.push_back(index);
+  }
+  sortAndUniqueVoxelIndices(&frame_voxels);
+
+  md_.recent_occupied_frames_.push_back(std::move(frame_voxels));
+  while (md_.recent_occupied_frames_.size() >
+         static_cast<std::size_t>(mp_.occupancy_frame_history_count_))
+  {
+    md_.recent_occupied_frames_.pop_front();
+  }
+
+  std::vector<Eigen::Vector3i> next_union;
+  std::size_t union_capacity = 0;
+  for (const auto& frame : md_.recent_occupied_frames_)
+    union_capacity += frame.size();
+  next_union.reserve(union_capacity);
+  for (const auto& frame : md_.recent_occupied_frames_)
+    next_union.insert(next_union.end(), frame.begin(), frame.end());
+  sortAndUniqueVoxelIndices(&next_union);
+
+  // 只处理新旧并集的差集，避免每帧重复撤销并重新膨胀所有静态点。
+  // applyOccupancyUpdate负责同步维护膨胀层引用计数，因此相邻障碍共享的
+  // 膨胀体素不会残留或被误删。
+  std::vector<Eigen::Vector3i> removed_voxels;
+  std::vector<Eigen::Vector3i> added_voxels;
+  std::set_difference(
+      md_.recent_occupied_union_.begin(), md_.recent_occupied_union_.end(),
+      next_union.begin(), next_union.end(),
+      std::back_inserter(removed_voxels), voxelIndexLess);
+  std::set_difference(
+      next_union.begin(), next_union.end(),
+      md_.recent_occupied_union_.begin(), md_.recent_occupied_union_.end(),
+      std::back_inserter(added_voxels), voxelIndexLess);
+  for (const auto& index : removed_voxels)
+  {
+    if (isInMap(index))
+      applyOccupancyUpdate(index, mp_.clamp_min_log_);
+  }
+  for (const auto& index : added_voxels)
+  {
+    if (isInMap(index))
+      applyOccupancyUpdate(index, mp_.clamp_max_log_);
+  }
+  md_.recent_occupied_union_ = std::move(next_union);
+}
+
+int class4_GridMap3D::getOccupancyFrameHistoryCount() const
+{
+  return mp_.occupancy_frame_history_count_;
+}
+
+void class4_GridMap3D::hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const
 {
   Eigen::Vector3i id_l;
   id_l(0) = addr / (mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2));
@@ -256,7 +1423,7 @@ void GridMap::hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const
   }
 }
 
-void GridMap::updateInflationLayer(const Eigen::Vector3i& id, int delta,
+void class4_GridMap3D::updateInflationLayer(const Eigen::Vector3i& id, int delta,
                                    const vector<Eigen::Vector3i>& offsets,
                                    std::vector<int>& cnt_buffer,
                                    std::vector<char>& flag_buffer,
@@ -279,13 +1446,13 @@ void GridMap::updateInflationLayer(const Eigen::Vector3i& id, int delta,
   }
 }
 
-void GridMap::updateInflation(const Eigen::Vector3i& id, int delta, const std::vector<char>* ignore_mask)
+void class4_GridMap3D::updateInflation(const Eigen::Vector3i& id, int delta, const std::vector<char>* ignore_mask)
 {
   updateInflationLayer(id, delta, md_.inflate_offsets_, md_.occupancy_buffer_inflate_cnt_,
                        md_.occupancy_buffer_inflate_, ignore_mask);
 }
 
-void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odds)
+void class4_GridMap3D::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odds)
 {
   if (!isInMap(id))
     return;
@@ -299,7 +1466,7 @@ void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odd
     updateInflation(id, now_occ ? 1 : -1);
 }
 
-void GridMap::resetCellByAddress(int addr)
+void class4_GridMap3D::resetCellByAddress(int addr)
 {
   Eigen::Vector3i id_g;
   hashIdToGlobalIndex(addr, id_g);
@@ -313,7 +1480,7 @@ void GridMap::resetCellByAddress(int addr)
   md_.flag_traverse_[addr] = -1;
 }
 
-void GridMap::resetCellByAddressForSliding(int addr, const std::vector<char>& clear_mask)
+void class4_GridMap3D::resetCellByAddressForSliding(int addr, const std::vector<char>& clear_mask)
 {
   Eigen::Vector3i id_g;
   hashIdToGlobalIndex(addr, id_g);
@@ -321,7 +1488,7 @@ void GridMap::resetCellByAddressForSliding(int addr, const std::vector<char>& cl
     updateInflation(id_g, -1, &clear_mask);
 }
 
-void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
+void class4_GridMap3D::updateSlidingMap(const Eigen::Vector3d& center)
 {
   if (!mp_.map_sliding_en_)
     return;
@@ -335,6 +1502,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   if ((shift_num.cwiseAbs().array() >= mp_.map_voxel_num_.array()).any())
   {
     resetAllMapData();
+    clearRecentOccupancyHistory();
     mp_.map_origin_idx_ = new_origin_idx;
     updateMapBoundaryFromIndex();
     md_.local_bound_min_ = mp_.map_bound_min_idx_;
@@ -420,14 +1588,15 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   boundIndex(md_.local_bound_max_);
 }
 
-void GridMap::resetBuffer()
+void class4_GridMap3D::resetBuffer()
 {
   resetAllMapData();
+  clearRecentOccupancyHistory();
   md_.local_bound_min_ = mp_.map_bound_min_idx_;
   md_.local_bound_max_ = mp_.map_bound_max_idx_;
 }
 
-void GridMap::resetBuffer(Eigen::Vector3d min_pos, Eigen::Vector3d max_pos)
+void class4_GridMap3D::resetBuffer(Eigen::Vector3d min_pos, Eigen::Vector3d max_pos)
 {
   Eigen::Vector3i min_id, max_id;
   posToIndex(min_pos, min_id);
@@ -446,7 +1615,7 @@ void GridMap::resetBuffer(Eigen::Vector3d min_pos, Eigen::Vector3d max_pos)
     }
 }
 
-int GridMap::setCacheOccupancy(Eigen::Vector3d pos, int occ)
+int class4_GridMap3D::setCacheOccupancy(Eigen::Vector3d pos, int occ)
 {
   if (occ != 1 && occ != 0)
     return INVALID_IDX;
@@ -471,7 +1640,7 @@ int GridMap::setCacheOccupancy(Eigen::Vector3d pos, int occ)
   return idx_ctns;
 }
 
-void GridMap::projectDepthImage()
+void class4_GridMap3D::projectDepthImage()
 {
   // md_.proj_points_.clear();
   md_.proj_points_cnt = 0;
@@ -539,13 +1708,33 @@ void GridMap::projectDepthImage()
   }
 }
 
-void GridMap::raycastProcess()
+void class4_GridMap3D::raycastProcess()
 {
   // if (md_.proj_points_.size() == 0)
   if (md_.proj_points_cnt == 0)
     return;
 
   updateSlidingMap(md_.ray_pos_);
+
+  if (mp_.occupancy_frame_history_count_ > 0)
+  {
+    // 5b局部避障只保留最近N帧点云的占据体素并集。每一帧都会生成新的
+    // 原始占据集合，历史超过N帧后立即删除，不再使用长期概率累计。
+    std::vector<Eigen::Vector3d> frame_occupied_points;
+    frame_occupied_points.reserve(md_.proj_points_cnt);
+    for (int i = 0; i < md_.proj_points_cnt; ++i)
+    {
+      const Eigen::Vector3d& point = md_.proj_points_[i];
+      if (!point.allFinite() || !isInMap(point))
+        continue;
+      const double ray_length = (point - md_.ray_pos_).norm();
+      if (!std::isfinite(ray_length) || ray_length > mp_.max_ray_length_)
+        continue;
+      frame_occupied_points.push_back(point);
+    }
+    updateRecentOccupancyFrame(frame_occupied_points);
+    return;
+  }
 
   md_.raycast_num_ += 1;
 
@@ -704,7 +1893,7 @@ void GridMap::raycastProcess()
   }
 }
 
-Eigen::Vector3d GridMap::closetPointInMap(const Eigen::Vector3d &pt, const Eigen::Vector3d &ray_pos)
+Eigen::Vector3d class4_GridMap3D::closetPointInMap(const Eigen::Vector3d &pt, const Eigen::Vector3d &ray_pos)
 {
   Eigen::Vector3d diff = pt - ray_pos;
   Eigen::Vector3d max_tc = mp_.map_max_boundary_ - ray_pos;
@@ -730,7 +1919,7 @@ Eigen::Vector3d GridMap::closetPointInMap(const Eigen::Vector3d &pt, const Eigen
   return ray_pos + (min_t - 1e-3) * diff;
 }
 
-void GridMap::visCallback()
+void class4_GridMap3D::visCallback()
 {
 
   publishMap();
@@ -740,7 +1929,7 @@ void GridMap::visCallback()
   publishDepthCloud();
 }
 
-void GridMap::updateOccupancyCallback()
+void class4_GridMap3D::updateOccupancyCallback()
 {
   if (!md_.occ_need_update_)
     return;
@@ -753,6 +1942,7 @@ void GridMap::updateOccupancyCallback()
     projectDepthImage();
   // t2 = ros::Time::now();
   raycastProcess();
+  md_.has_first_occupancy_update_ = true;
   // t3 = ros::Time::now();
 
   // t4 = ros::Time::now();
@@ -771,10 +1961,13 @@ void GridMap::updateOccupancyCallback()
   md_.use_cloud_update_ = false;
 }
 
-void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &img,
+void class4_GridMap3D::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &img,
                                 const nav_msgs::msg::Odometry::ConstSharedPtr &pose)
 {
   if (mp_.sensor_type_ != "depth")
+    return;
+  if (!validateFrame(img->header.frame_id, expected_depth_frame_, "depth_image") ||
+      !validateFrame(pose->header.frame_id, expected_sensor_odom_frame_, "sensor_odom"))
     return;
 
   /* get depth image */
@@ -834,9 +2027,11 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &i
   }
 }
 
-void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &pose_msg)
+void class4_GridMap3D::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &pose_msg)
 {
   if (mp_.sensor_type_ != "lidar")
+    return;
+  if (!validateFrame(pose_msg->header.frame_id, expected_sensor_odom_frame_, "sensor_odom"))
     return;
 
   const geometry_msgs::msg::Pose &sensor_pose = pose_msg->pose.pose;
@@ -863,15 +2058,20 @@ void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &
   updateSlidingMap(md_.ray_pos_);
 }
 
-void GridMap::slidingMapFrameCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &pose)
+void class4_GridMap3D::slidingMapFrameCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &pose)
 {
+  if (!validateFrame(pose->header.frame_id, expected_body_odom_frame_, "body_odom"))
+    return;
+
   const geometry_msgs::msg::Point &pos = pose->pose.pose.position;
   md_.sliding_map_frame_pos_ = Eigen::Vector3d(pos.x, pos.y, pos.z);
 }
 
-void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &img)
+void class4_GridMap3D::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &img)
 {
   if (mp_.sensor_type_ != "lidar")
+    return;
+  if (!validateFrame(img->header.frame_id, expected_point_cloud_frame_, "point_cloud"))
     return;
 
   if (!md_.has_ray_pose_)
@@ -883,8 +2083,6 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
 
   pcl::PointCloud<pcl::PointXYZ> latest_cloud;
   pcl::fromROSMsg(*img, latest_cloud);
-
-  md_.has_cloud_ = true;
 
   if (latest_cloud.points.size() == 0)
     return;
@@ -933,11 +2131,12 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   if (md_.proj_points_cnt == 0)
     return;
 
+  md_.has_cloud_ = true;
   md_.use_cloud_update_ = true;
   md_.occ_need_update_ = true;
 }
 
-void GridMap::publishMap()
+void class4_GridMap3D::publishMap()
 {
 
   if (map_pub_->get_subscription_count() == 0)
@@ -977,7 +2176,7 @@ void GridMap::publishMap()
   map_pub_->publish(cloud_msg);
 }
 
-void GridMap::publishMapInflate(bool all_info)
+void class4_GridMap3D::publishMapInflate(bool all_info)
 {
 
   if (map_inf_pub_->get_subscription_count() == 0)
@@ -1021,7 +2220,7 @@ void GridMap::publishMapInflate(bool all_info)
   // ROS_INFO("pub map");
 }
 
-void GridMap::publishSlidingMapFrame()
+void class4_GridMap3D::publishSlidingMapFrame()
 {
   if (mp_.sliding_map_frame_id_.empty())
     return;
@@ -1037,7 +2236,7 @@ void GridMap::publishSlidingMapFrame()
   tf_broadcaster_->sendTransform(transform);
 }
 
-void GridMap::publishSlidingMapBBox()
+void class4_GridMap3D::publishSlidingMapBBox()
 {
   if (sliding_map_bbox_pub_->get_subscription_count() == 0)
     return;
@@ -1092,7 +2291,7 @@ void GridMap::publishSlidingMapBBox()
   sliding_map_bbox_pub_->publish(marker);
 }
 
-void GridMap::publishUnknown()
+void class4_GridMap3D::publishUnknown()
 {
   pcl::PointXYZ pt;
   pcl::PointCloud<pcl::PointXYZ> cloud;
@@ -1133,24 +2332,39 @@ void GridMap::publishUnknown()
   unknown_pub_->publish(cloud_msg);
 }
 
-bool GridMap::odomValid() { return md_.has_ray_pose_; }
+bool class4_GridMap3D::odomValid() { return md_.has_ray_pose_; }
 
-bool GridMap::hasDepthObservation() { return md_.has_first_depth_; }
+bool class4_GridMap3D::hasDepthObservation() { return md_.has_first_depth_; }
 
-Eigen::Vector3d GridMap::getOrigin() { return mp_.map_origin_; }
+bool class4_GridMap3D::inputReady()
+{
+  const bool has_sensor_data =
+      mp_.sensor_type_ == "lidar" ? md_.has_cloud_ : md_.has_first_depth_;
+  return md_.has_ray_pose_ && has_sensor_data && md_.has_first_occupancy_update_;
+}
+
+void class4_GridMap3D::resetInputReadiness()
+{
+  md_.has_ray_pose_ = false;
+  md_.has_cloud_ = false;
+  md_.has_first_depth_ = false;
+  md_.has_first_occupancy_update_ = false;
+}
+
+Eigen::Vector3d class4_GridMap3D::getOrigin() { return mp_.map_origin_; }
 
 // int GridMap::getVoxelNum() {
 //   return mp_.map_voxel_num_[0] * mp_.map_voxel_num_[1] * mp_.map_voxel_num_[2];
 // }
 
-void GridMap::getRegion(Eigen::Vector3d &ori, Eigen::Vector3d &size)
+void class4_GridMap3D::getRegion(Eigen::Vector3d &ori, Eigen::Vector3d &size)
 {
   ori = mp_.map_origin_, size = mp_.map_size_;
 }
 
 // GridMap
 
-void GridMap::publishDepthCloud()
+void class4_GridMap3D::publishDepthCloud()
 {
   if (depth_cloud_pub_->get_subscription_count() == 0)
     return;

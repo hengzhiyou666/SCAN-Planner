@@ -5,10 +5,11 @@ scan_planner_node:
     fsm.navi_mode: 1
     fsm.thresh_replan: 1.0
     fsm.thresh_no_replan: 0.1
+    fsm.globalpath_same_tolerance: 0.02
     fsm.planning_horizon: 7.5
     fsm.emergency_time: 1.0
     fsm.fail_safe: true
-    fsm.max_replan_fail_count: 1000
+    fsm.max_replan_fail_count: 3       # 连续普通规划失败达到3次后发布原地停止路径；保留当前任务并继续重试。
 
     grid_map.resolution: 0.05
     grid_map.sliding_map_size_x: 10.0
@@ -19,6 +20,7 @@ scan_planner_node:
     grid_map.local_update_range_z: 2.5
     grid_map.map_sliding_en: true
     grid_map.map_sliding_thresh: 0.2
+    grid_map.occupancy_frame_history_count: 2
     grid_map.double_cylinder_radius: 0.25
     grid_map.double_cylinder_offset: 0.18
     grid_map.body_height: 0.4
@@ -50,17 +52,75 @@ scan_planner_node:
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
+    # Global path arc-length resampling distance; the final two intervals share the remaining length.
+    global_path.resampled_point_distance: 0.20
+    global_path.closed_loop: false
+    global_path.loop_count: 0
+    global_path.goal_progress_tolerance: 0.20
+    global_path.goal_position_tolerance: 0.20
+    global_path.goal_speed_tolerance: 0.10
+    global_path.progress_search_backward_distance: 0.40
+    global_path.progress_search_forward_distance: 2.00
+    global_path.progress_max_lateral_distance: 1.00
+    global_path.progress_max_heading_error_deg: 80.0
+    global_path.progress_max_jump_distance: 0.80
+    global_path.progress_backward_tolerance: 0.10
+    global_path.progress_displacement_scale: 2.0
+    global_path.progress_displacement_slack: 0.05
+    global_path.loop_seam_distance: 0.50
+    global_path.mapping_max_guide_progress_ratio: 1.50
+    global_path.mapping_forward_slack: 0.10
+    global_path.mapping_max_lateral_distance: 1.00
+    global_path.merge_enabled: true
+    global_path.merge_min_forward_distance: 0.50
+    global_path.merge_lateral_distance_scale: 1.0
+    global_path.merge_max_forward_distance: 2.0
+    global_path.merge_max_curvature: 2.0
+
+    local_target.adaptive_backoff_enabled: true
+    local_target.adaptive_backoff_step: 1.0
+    local_target.minimum_lookahead_distance: 1.0
+
+    # 只检查球内实际OCCUPIED体素；UNKNOWN、地图外和地下部分忽略。
+    local_path.start_obstacle_guard_enabled: true
+    local_path.start_obstacle_guard_radius: 0.30
+    local_path.collision_check_max_spatial_step: 0.20
+    local_path.collision_check_max_temporal_step: 0.20
+    local_path.final_collision_corridor_enabled: true
+    local_path.final_collision_corridor_left: 0.20
+    local_path.final_collision_corridor_right: 0.20
+    local_path.final_collision_corridor_up: 0.20
+    local_path.final_collision_corridor_down: 0.20
+    local_path.final_collision_corridor_resolution: 0.05
+
+    direct_corridor.enabled: true
+    direct_corridor.left_width: 0.50
+    direct_corridor.right_width: 0.50
+    direct_corridor.up_height: 0.30
+    direct_corridor.down_height: 0.30
+    direct_corridor.resolution: 0.05
+    direct_corridor.unknown_is_obstacle: true
+    direct_corridor.clear_confirm_count: 3
+    # C点之后的直通参考拟合目标；超限时生成器增强约束或使用高贴合退化。
+    direct_corridor.max_reference_path_deviation: 0.30
+    avoidance.smoothness_level_0_to_10: 9
+    avoidance.max_composite_guide_deviation: 0.15
+    avoidance.use_exact_composite_guide: false
+    avoidance.a_star_time_limit: 0.50
+    avoidance.a_star_search_resolution: 0.10
+
     manager.max_vel: 0.75
     manager.max_acc: 0.5
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
     manager.feasibility_tolerance: 0.5
-    manager.planning_horizon: 7.5
+    manager.planning_horizon: 7.0
 
-    optimization.lambda_smooth: 1.0
+    optimization.lambda_smooth: 5.0
     optimization.lambda_collision: 1.0
     optimization.lambda_feasibility: 0.1
     optimization.lambda_fitness: 1.0
+    optimization.lambda_reference_path: 1.0
     optimization.dist0: 0.2
     optimization.max_vel: 0.75
     optimization.max_acc: 0.5

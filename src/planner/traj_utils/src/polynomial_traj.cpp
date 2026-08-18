@@ -1,7 +1,7 @@
 #include <iostream>
 #include <traj_utils/polynomial_traj.h>
 
-PolynomialTraj PolynomialTraj::minSnapTraj(const Eigen::MatrixXd &Pos, const Eigen::Vector3d &start_vel,
+PolynomialTraj PolynomialTraj::minJerkTraj(const Eigen::MatrixXd &Pos, const Eigen::Vector3d &start_vel,
                                            const Eigen::Vector3d &end_vel, const Eigen::Vector3d &start_acc,
                                            const Eigen::Vector3d &end_acc, const Eigen::VectorXd &Time)
 {
@@ -109,7 +109,7 @@ PolynomialTraj PolynomialTraj::minSnapTraj(const Eigen::MatrixXd &Pos, const Eig
   Eigen::VectorXd Dy1 = C * Dy;
   Eigen::VectorXd Dz1 = C * Dz;
 
-  /* ---------- minimum snap matrix ---------- */
+  /* ---------- minimum jerk cost matrix ---------- */
   Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(seg_num * 6, seg_num * 6);
 
   for (int k = 0; k < seg_num; k++)

@@ -14,7 +14,7 @@
 
 #include "bspline_opt/uniform_bspline.h"
 
-namespace scan_planner
+namespace codegroup_scanplanner
 {
 class OpenLoopController : public rclcpp::Node
 {
@@ -144,12 +144,12 @@ private:
   Eigen::Vector3d current_pos_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d current_vel_{Eigen::Vector3d::Zero()};
 };
-}  // namespace scan_planner
+}  // namespace codegroup_scanplanner
 
 int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<scan_planner::OpenLoopController>());
+  rclcpp::spin(std::make_shared<codegroup_scanplanner::OpenLoopController>());
   rclcpp::shutdown();
   return 0;
 }

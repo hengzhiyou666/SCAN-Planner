@@ -1,6 +1,6 @@
 #include "bspline_opt/uniform_bspline.h"
 
-namespace scan_planner
+namespace codegroup_scanplanner
 {
 
   UniformBspline::UniformBspline(const Eigen::MatrixXd &points, const int &order,
@@ -278,6 +278,260 @@ namespace scan_planner
     // cout << "[B-spline]: parameterization ok." << endl;
   }
 
+  bool UniformBspline::parameterizeToBsplineExactPoints(
+      const double &ts, const vector<Eigen::Vector3d> &point_set,
+      const Eigen::Vector3d &start_velocity,
+      const Eigen::Vector3d &end_velocity, Eigen::MatrixXd &ctrl_pts)
+  {
+    ctrl_pts.resize(0, 0);
+    if (!std::isfinite(ts) || ts <= 1e-9 || point_set.size() <= 3 ||
+        !start_velocity.allFinite() || !end_velocity.allFinite())
+      return false;
+    for (const auto &point : point_set)
+      if (!point.allFinite())
+        return false;
+
+    const Eigen::Index point_count =
+        static_cast<Eigen::Index>(point_set.size());
+    Eigen::MatrixXd system =
+        Eigen::MatrixXd::Zero(point_count + 2, point_count + 2);
+    Eigen::MatrixXd right_hand_side =
+        Eigen::MatrixXd::Zero(point_count + 2, 3);
+
+    // 在均匀三次 B 样条的节点时刻，第 i 个曲线点为
+    // (Q_i + 4 Q_{i+1} + Q_{i+2}) / 6。
+    for (Eigen::Index index = 0; index < point_count; ++index)
+    {
+      system(index, index) = 1.0 / 6.0;
+      system(index, index + 1) = 4.0 / 6.0;
+      system(index, index + 2) = 1.0 / 6.0;
+      right_hand_side.row(index) = point_set[index].transpose();
+    }
+
+    // 两个剩余自由度用于满足起终点速度；位置方程仍保持严格成立。
+    system(point_count, 0) = -1.0 / (2.0 * ts);
+    system(point_count, 2) = 1.0 / (2.0 * ts);
+    right_hand_side.row(point_count) = start_velocity.transpose();
+    system(point_count + 1, point_count - 1) = -1.0 / (2.0 * ts);
+    system(point_count + 1, point_count + 1) = 1.0 / (2.0 * ts);
+    right_hand_side.row(point_count + 1) = end_velocity.transpose();
+
+    const Eigen::FullPivLU<Eigen::MatrixXd> decomposition(system);
+    if (!decomposition.isInvertible())
+      return false;
+    const Eigen::MatrixXd solution = decomposition.solve(right_hand_side);
+    if (!solution.allFinite())
+      return false;
+
+    const double residual =
+        (system * solution - right_hand_side).cwiseAbs().maxCoeff();
+    if (!std::isfinite(residual) || residual > 1e-8)
+      return false;
+
+    ctrl_pts = solution.transpose();
+    return ctrl_pts.rows() == 3 && ctrl_pts.cols() == point_count + 2 &&
+           ctrl_pts.allFinite();
+  }
+
+  bool UniformBspline::parameterizeToBsplineWithExactPointConstraints(
+      const double &ts, const vector<Eigen::Vector3d> &point_set,
+      const vector<Eigen::Vector3d> &start_end_derivative,
+      const vector<int> &exact_point_indices,
+      const bool enforce_exact_start_boundary, Eigen::MatrixXd &ctrl_pts)
+  {
+    ctrl_pts.resize(0, 0);
+    if (!std::isfinite(ts) || ts <= 1e-9 || point_set.size() <= 3 ||
+        start_end_derivative.size() != 4 || exact_point_indices.empty())
+      return false;
+    for (const auto &point : point_set)
+      if (!point.allFinite())
+        return false;
+    for (const auto &derivative : start_end_derivative)
+      if (!derivative.allFinite())
+        return false;
+
+    const Eigen::Index point_count =
+        static_cast<Eigen::Index>(point_set.size());
+    const Eigen::Index control_point_count = point_count + 2;
+
+    // Soft least-squares system: every composite-guide point plus endpoint
+    // velocity/acceleration.  These are the same equations as the original
+    // parameterizeToBspline(), but only selected positions are made exact.
+    Eigen::MatrixXd soft_system =
+        Eigen::MatrixXd::Zero(point_count + 4, control_point_count);
+    Eigen::MatrixXd soft_right_hand_side =
+        Eigen::MatrixXd::Zero(point_count + 4, 3);
+    for (Eigen::Index index = 0; index < point_count; ++index)
+    {
+      soft_system(index, index) = 1.0 / 6.0;
+      soft_system(index, index + 1) = 4.0 / 6.0;
+      soft_system(index, index + 2) = 1.0 / 6.0;
+      soft_right_hand_side.row(index) = point_set[index].transpose();
+    }
+    soft_system(point_count, 0) = -1.0 / (2.0 * ts);
+    soft_system(point_count, 2) = 1.0 / (2.0 * ts);
+    soft_system(point_count + 1, point_count - 1) = -1.0 / (2.0 * ts);
+    soft_system(point_count + 1, point_count + 1) = 1.0 / (2.0 * ts);
+    soft_system(point_count + 2, 0) = 1.0 / (ts * ts);
+    soft_system(point_count + 2, 1) = -2.0 / (ts * ts);
+    soft_system(point_count + 2, 2) = 1.0 / (ts * ts);
+    soft_system(point_count + 3, point_count - 1) = 1.0 / (ts * ts);
+    soft_system(point_count + 3, point_count) = -2.0 / (ts * ts);
+    soft_system(point_count + 3, point_count + 1) = 1.0 / (ts * ts);
+    for (Eigen::Index index = 0; index < 4; ++index)
+      soft_right_hand_side.row(point_count + index) =
+          start_end_derivative[index].transpose();
+
+    std::vector<int> exact_indices = exact_point_indices;
+    std::sort(exact_indices.begin(), exact_indices.end());
+    exact_indices.erase(
+        std::unique(exact_indices.begin(), exact_indices.end()),
+        exact_indices.end());
+    for (const int index : exact_indices)
+      if (index < 0 || index >= point_count)
+        return false;
+
+    // The exact start-position row is already implied by the complete start
+    // boundary below.  Removing a duplicate row keeps the KKT matrix full rank.
+    if (enforce_exact_start_boundary)
+    {
+      exact_indices.erase(
+          std::remove(exact_indices.begin(), exact_indices.end(), 0),
+          exact_indices.end());
+    }
+
+    const Eigen::Index start_constraint_count =
+        enforce_exact_start_boundary ? 3 : 0;
+    const Eigen::Index hard_constraint_count =
+        start_constraint_count +
+        static_cast<Eigen::Index>(exact_indices.size());
+    if (hard_constraint_count <= 0 ||
+        hard_constraint_count > control_point_count)
+      return false;
+
+    Eigen::MatrixXd hard_system =
+        Eigen::MatrixXd::Zero(hard_constraint_count, control_point_count);
+    Eigen::MatrixXd hard_right_hand_side =
+        Eigen::MatrixXd::Zero(hard_constraint_count, 3);
+    Eigen::Index hard_row = 0;
+    if (enforce_exact_start_boundary)
+    {
+      // These three equations are algebraically identical to the former
+      // post-solve reconstruction of Q0,Q1,Q2, but they now participate in the
+      // constrained solve and therefore cannot invalidate another hard anchor.
+      hard_system(hard_row, 0) = 1.0 / 6.0;
+      hard_system(hard_row, 1) = 4.0 / 6.0;
+      hard_system(hard_row, 2) = 1.0 / 6.0;
+      hard_right_hand_side.row(hard_row++) = point_set.front().transpose();
+      hard_system(hard_row, 0) = -1.0 / (2.0 * ts);
+      hard_system(hard_row, 2) = 1.0 / (2.0 * ts);
+      hard_right_hand_side.row(hard_row++) =
+          start_end_derivative[0].transpose();
+      hard_system(hard_row, 0) = 1.0 / (ts * ts);
+      hard_system(hard_row, 1) = -2.0 / (ts * ts);
+      hard_system(hard_row, 2) = 1.0 / (ts * ts);
+      hard_right_hand_side.row(hard_row++) =
+          start_end_derivative[2].transpose();
+    }
+    for (const int index : exact_indices)
+    {
+      hard_system(hard_row, index) = 1.0 / 6.0;
+      hard_system(hard_row, index + 1) = 4.0 / 6.0;
+      hard_system(hard_row, index + 2) = 1.0 / 6.0;
+      hard_right_hand_side.row(hard_row++) = point_set[index].transpose();
+    }
+
+    // 当硬约束数量恰好等于控制点数量时（高贴合退化会严格经过全部
+    // 密集参考节点，同时硬约束起点位置/速度/加速度），约束本身已经
+    // 唯一决定控制点。此时直接解 C Q=D 比构造带冗余软目标的KKT系统
+    // 数值上更稳定，也避免满约束KKT被FullPivLU判为奇异。
+    if (hard_constraint_count == control_point_count)
+    {
+      Eigen::MatrixXd scaled_hard_system = hard_system;
+      Eigen::MatrixXd scaled_hard_right_hand_side = hard_right_hand_side;
+      for (Eigen::Index row = 0; row < hard_constraint_count; ++row)
+      {
+        const double row_scale =
+            scaled_hard_system.row(row).cwiseAbs().maxCoeff();
+        if (!std::isfinite(row_scale) || row_scale <= 1e-15)
+          return false;
+        scaled_hard_system.row(row) /= row_scale;
+        scaled_hard_right_hand_side.row(row) /= row_scale;
+      }
+      const Eigen::FullPivLU<Eigen::MatrixXd> hard_decomposition(
+          scaled_hard_system);
+      if (!hard_decomposition.isInvertible())
+        return false;
+      const Eigen::MatrixXd control_solution =
+          hard_decomposition.solve(scaled_hard_right_hand_side);
+      if (!control_solution.allFinite())
+        return false;
+      const double hard_scale = std::max(
+          1.0, hard_right_hand_side.cwiseAbs().maxCoeff());
+      const double hard_residual =
+          (hard_system * control_solution - hard_right_hand_side)
+              .cwiseAbs()
+              .maxCoeff();
+      if (!std::isfinite(hard_residual) ||
+          hard_residual > 1e-8 * hard_scale)
+        return false;
+      ctrl_pts = control_solution.transpose();
+      return ctrl_pts.rows() == 3 &&
+             ctrl_pts.cols() == control_point_count && ctrl_pts.allFinite();
+    }
+
+    // Equality-constrained least squares:
+    //   min ||A Q - B||^2  subject to C Q = D
+    // is solved by the KKT system [A^T A C^T; C 0][Q;lambda]=[A^T B;D].
+    const Eigen::MatrixXd normal_matrix =
+        soft_system.transpose() * soft_system;
+    Eigen::MatrixXd kkt = Eigen::MatrixXd::Zero(
+        control_point_count + hard_constraint_count,
+        control_point_count + hard_constraint_count);
+    kkt.topLeftCorner(control_point_count, control_point_count) =
+        normal_matrix;
+    kkt.topRightCorner(control_point_count, hard_constraint_count) =
+        hard_system.transpose();
+    kkt.bottomLeftCorner(hard_constraint_count, control_point_count) =
+        hard_system;
+
+    Eigen::MatrixXd kkt_right_hand_side = Eigen::MatrixXd::Zero(
+        control_point_count + hard_constraint_count, 3);
+    kkt_right_hand_side.topRows(control_point_count) =
+        soft_system.transpose() * soft_right_hand_side;
+    kkt_right_hand_side.bottomRows(hard_constraint_count) =
+        hard_right_hand_side;
+
+    const Eigen::FullPivLU<Eigen::MatrixXd> decomposition(kkt);
+    if (!decomposition.isInvertible())
+      return false;
+    const Eigen::MatrixXd solution =
+        decomposition.solve(kkt_right_hand_side);
+    if (!solution.allFinite())
+      return false;
+
+    const Eigen::MatrixXd control_solution =
+        solution.topRows(control_point_count);
+    const double hard_scale = std::max(
+        1.0, hard_right_hand_side.cwiseAbs().maxCoeff());
+    const double hard_residual =
+        (hard_system * control_solution - hard_right_hand_side)
+            .cwiseAbs()
+            .maxCoeff();
+    const double kkt_scale = std::max(
+        1.0, kkt_right_hand_side.cwiseAbs().maxCoeff());
+    const double kkt_residual =
+        (kkt * solution - kkt_right_hand_side).cwiseAbs().maxCoeff();
+    if (!std::isfinite(hard_residual) || !std::isfinite(kkt_residual) ||
+        hard_residual > 1e-8 * hard_scale ||
+        kkt_residual > 1e-8 * kkt_scale)
+      return false;
+
+    ctrl_pts = control_solution.transpose();
+    return ctrl_pts.rows() == 3 && ctrl_pts.cols() == control_point_count &&
+           ctrl_pts.allFinite();
+  }
+
   double UniformBspline::getTimeSum()
   {
     double tm, tmp;
@@ -372,4 +626,4 @@ namespace scan_planner
     mean_a = mean_acc;
     max_a = max_acc;
   }
-} // namespace scan_planner
+} // namespace codegroup_scanplanner

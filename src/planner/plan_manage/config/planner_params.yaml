@@ -1,0 +1,291 @@
+# dog3 使用 SCAN-Planner 模式3的唯一配置文件。
+# mode3_i_global_o_localpath.launch.py 不提供 navi_mode、话题、坐标系或算法参数覆盖入口；
+# 修改部署配置时只修改本文件，然后重新启动节点。
+
+scan_planner_node:
+  ros__parameters:
+
+    use_sim_time: false
+
+    # ================= 运行频率与重规划周期 =================
+
+    # FSM状态检查频率，单位：Hz。
+    fsm.exec_frequency: 100.0
+    # 当前轨迹碰撞安全检查频率，单位：Hz。
+    fsm.safety_check_frequency: 20.0
+    # 三维占据地图的处理频率，单位：Hz。
+    grid_map.update_frequency: 20.0
+    # 三维占据地图在RViz中的发布频率，单位：Hz；只影响显示刷新。
+    visualization.grid_map_frequency: 1.0
+    # 规划失败后再次尝试规划前的最短等待时间，单位：秒。
+    fsm.failure_retry_wait_time: 0.2
+    # 两次正常重新规划之间的最短时间，单位：秒。
+    fsm.min_time_between_replans: 0.2
+    # 无论机器狗静止还是运动，即使没有达到距离触发条件，超过此时间也重新规划，单位：秒。
+    # 静止时新路径使用零速度、零加速度作为起点；安全碰撞检查仍按20Hz运行。
+    fsm.max_time_between_replans: 0.2
+
+    # ================= 实测运动状态（5b与6b解耦） =================
+
+    # true=使用2a写入Odometry.twist的FAST-LIO真实速度；false=只用位置差分估速。
+    motion.use_odom_velocity: true
+    # 兼容旧版2a或旧rosbag：twist近似为零但位置连续变化时，允许位置差分速度兜底。
+    motion.use_position_velocity_fallback: true
+    # 水平速度连续高于该值后判定为运动，单位：m/s。
+    motion.start_speed_threshold: 0.08
+    # 水平速度连续低于该值后判定为静止，单位：m/s；低于启动阈值形成迟滞区。
+    motion.stop_speed_threshold: 0.04
+    # 运动/静止状态所需的连续确认时间，避免定位速度噪声引起频繁切换，单位：秒。
+    motion.start_confirm_time: 0.2
+    motion.stop_confirm_time: 0.5
+    # 速度和加速度低通滤波系数，范围0~1；越大越跟随最新测量。
+    motion.velocity_filter_alpha: 0.35
+    motion.acceleration_filter_alpha: 0.25
+    # 超过以下范围的速度或加速度测量视为异常，单位分别为m/s、m/s²。
+    motion.max_valid_speed: 2.0
+    motion.max_valid_acceleration: 3.0
+    # twist速度与位置差分速度相差超过该值时打印警告，单位：m/s。
+    motion.velocity_disagreement_threshold: 0.5
+    # 超过该时间未收到新里程计，冻结轨迹时间并禁止用旧状态重新规划，单位：秒。
+    motion.odom_timeout: 0.5
+
+
+    # ================= 本机可视化 =================
+
+    # true：使用 1_run_scanplanner.sh 在PC上启动规划器时，同时启动独立的RViz2节点。
+    # false：只启动规划器节点。
+    # dog3环境会强制禁用RViz，避免真机部署时误启动图形界面。
+    visualization.use_rviz: true
+    # PC使用rosbag查看算法时跟随包内/clock，使循环回放发生时间回跳后
+    # RViz和规划器能够重置时间相关缓存。dog3环境仍使用上面的use_sim_time=false。
+    visualization.use_sim_time: true
+    # 本机RViz启动时额外发布一份仅用于显示的点云，将消息头中的vita_lidar
+    # 改为与其重合的lidar_frame。原始/lidar_points及真机TF树保持不变。
+    visualization.republish_point_cloud_for_rviz: true
+    visualization.rviz_point_cloud_topic: "/lidar_points_rviz"
+    visualization.rviz_point_cloud_frame: "lidar_frame"
+
+    # ================= 部署接口：更换上下游模块时主要修改此区域 =================
+
+    # ----------------- 固定运行模式 -----------------
+    # 1=RViz手动目标点，2=预设关键点，3=订阅全局参考路径。
+    # 本工程固定使用模式3。
+    fsm.navi_mode: 3
+
+    # ----------------- 输入话题 -----------------
+    # 机器狗当前位置、姿态和速度。
+    topics.body_odom: "/relocalizing/map_frame/odometry"
+    # GridMap 所需的传感器位姿。本工程定位里程计描述的就是 lidar_frame 位姿，
+    # 因而可与 body_odom 使用同一话题，并将 grid_map.need_extrinsic 设为 false。
+    topics.sensor_odom: "/relocalizing/map_frame/odometry"
+    # 当前激光点云，用于构建局部障碍地图。
+    topics.point_cloud: "/lidar_points"
+    # 输入点云header.frame_id实际为vita_lidar。它与lidar_frame原点和坐标轴
+    # 完全相同；本机RViz模式会发布二者之间的全零静态TF。
+    frames.point_cloud: "vita_lidar"
+    # 模式3的全局参考路径。
+    topics.global_path: "/map_frame/global_path"
+    # 模式1输入；当前模式3不会订阅。
+    topics.manual_goal: "/move_base_simple/goal"
+    # 深度相机输入；grid_map.sensor_type=lidar 时不会订阅。
+    topics.depth_image: "/camera/aligned_depth_to_color/image_raw"
+
+    # ----------------- 主要输出话题 -----------------
+    # 连续B样条轨迹，消息类型：scan_planner_msgs/msg/Bspline。
+    topics.bspline: "/planning/bspline"
+    # 将B样条按时间采样后的离散局部路径，消息类型：nav_msgs/msg/Path。
+    topics.local_path: "/map_frame/local_path"
+    topics.data_display: "/planning/data_display"
+    topics.self_inflation: "/planning/self_inflation"
+
+    # ----------------- 地图和调试输出话题 -----------------
+    topics.occupancy: "/grid_map/occupancy"
+    topics.occupancy_inflate: "/grid_map/occupancy_3d_ex"
+    topics.sliding_map_bbox: "/grid_map/sliding_map_bbox"
+    topics.unknown: "/grid_map/unknown"
+    topics.depth_cloud: "/grid_map/depth_cloud"
+    topics.sensor_pose_extrinsic: "/grid_map/sensor_pose_extrinsic"
+
+    # ----------------- 坐标系 -----------------
+    # 注意：当前代码只检查 frame_id，不负责 TF 变换；各输入的坐标数值必须真实处于对应坐标系。
+    frames.planning: "map_frame"
+    frames.reference_path: "map_frame"
+    frames.body_odom: "map_frame"
+    frames.sensor_odom: "map_frame"
+    frames.depth_image: "camera_depth_optical_frame"
+    # false=不匹配时警告但继续；现场确认所有 frame 后建议改为 true。
+    frames.strict_check: false
+
+    # ----------------- 标准局部路径输出 -----------------
+    local_path.publish: true
+    # 对连续B样条的时间采样间隔，单位：秒。
+    local_path.sample_dt: 0.1
+    # 单条 Path 最大点数，防止异常轨迹占用过多内存。
+    local_path.max_samples: 10000
+    # true=强制局部路径沿当前机身正前方离开起点；false=不额外约束出发方向。
+    # 当前dog3的机身正前方定义为lidar_frame的X负方向。运动时保留实测速度
+    # 大小并强制其方向，静止时保持零速度并使用manager.max_acc沿正前方起步。
+    local_path.force_body_direction_at_start: true
+    # 当前位置三维球形近障保护：只在球内存在原始占据体素时，立即用
+    # 当前位置单点停止路径覆盖旧路径；UNKNOWN、地图外和地下部分忽略。
+    local_path.start_obstacle_guard_enabled: true
+    local_path.start_obstacle_guard_radius: 0.30
+    # 最终局部B样条连续碰撞复查的最大空间采样间隔，单位：米。
+    local_path.collision_check_max_spatial_step: 0.20
+    # 最终局部B样条连续碰撞复查的最大时间采样间隔，单位：秒。
+    local_path.collision_check_max_temporal_step: 0.20
+    # 对最终实际生成的局部B样条执行统一矩形走廊检查。发现障碍时，避障
+    # 分支截取并发布障碍前已经确认安全的轨迹前缀，同时保留任务继续重试。
+    local_path.final_collision_corridor_enabled: true
+    local_path.final_collision_corridor_left: 0.20
+    local_path.final_collision_corridor_right: 0.20
+    local_path.final_collision_corridor_up: 0.20
+    local_path.final_collision_corridor_down: 0.20
+    local_path.final_collision_corridor_resolution: 0.05
+
+    # ================= 局部障碍地图参数 =================
+
+    grid_map.sensor_type: "lidar"
+    grid_map.frame_id: "map_frame"
+    grid_map.sliding_map_frame_id: "sliding_map"
+    grid_map.ground_height: 0.0
+    # false=点云在 lidar_frame，结合 sensor_odom 转到 map_frame。
+    grid_map.cloud_is_world: false
+    # sensor_odom 已是 lidar_frame 位姿，不再叠加上游工程内置的 IMU到雷达外参。
+    grid_map.need_extrinsic: false
+    grid_map.resolution: 0.05            # 单个三维体素的边长，单位：米；当前为5厘米。
+    grid_map.sliding_map_size_x: 16.0    # 三维滑动地图在X方向的总长度，单位：米。
+    grid_map.sliding_map_size_y: 16.0    # 三维滑动地图在Y方向的总长度，单位：米。
+    grid_map.sliding_map_size_z: 5.0     # 三维滑动地图在Z方向的总高度，单位：米。
+    grid_map.local_update_range_x: 7.5   # 点云在X方向的更新半范围，实际覆盖当前位置前后各7.5米。
+    grid_map.local_update_range_y: 7.5   # 点云在Y方向的更新半范围，实际覆盖当前位置左右各7.5米。
+    grid_map.local_update_range_z: 2.5   # 点云在Z方向的更新半范围，实际覆盖当前位置上下各2.5米。
+    grid_map.map_sliding_en: true        # 是否启用地图随当前位置移动的三维滑动窗口。
+    grid_map.map_sliding_thresh: 0.2     # 地图中心移动达到该距离后执行滑动更新，单位：米。
+    # 原始占据地图由最近N帧点云体素的并集生成。1=仅当前帧，2=当前帧和
+    # 上一帧；推荐1或2，默认2可抵抗偶发的单帧漏扫。
+    grid_map.occupancy_frame_history_count: 2
+
+    # 机器狗水平碰撞体用前后双圆柱近似，单位：米。
+    grid_map.double_cylinder_radius: 0.3  # 前后双圆柱的水平半径，单位：米；对应约0.50米的机身碰撞宽度。
+    grid_map.double_cylinder_offset: 0.18
+    grid_map.obstacles_inflation_z_up: 0.1
+    grid_map.obstacles_inflation_z_down: 0.4
+
+    # 深度相机参数；当前 lidar 模式不使用。
+    grid_map.cx: 317.19183349609375
+    grid_map.cy: 256.4806823730469
+    grid_map.fx: 609.5884399414062
+    grid_map.fy: 609.22021484375
+    grid_map.depth_filter_maxdist: 3.0
+    grid_map.depth_filter_mindist: 0.3
+    grid_map.depth_filter_margin: 1
+    grid_map.k_depth_scaling_factor: 1000.0
+    grid_map.skip_pixel: 2
+
+    # 以下概率参数仅保留给手工栅格接口和兼容代码；最近N帧点云模式不再
+    # 使用长期概率累计生成实时局部障碍地图。
+    grid_map.p_hit: 0.85
+    grid_map.p_miss: 0.30
+    grid_map.p_min: 0.12
+    grid_map.p_max: 0.98
+    grid_map.p_occ: 0.80
+    grid_map.max_ray_length: 7.5
+    grid_map.vis_height: 0.3
+    grid_map.show_occ_time: false
+
+
+    # ================= 模式3和轨迹规划参数 =================
+
+    fsm.thresh_replan: 1.0
+    fsm.thresh_no_replan: 0.1
+    # 标准化后的全局路径点逐点距离不超过此值时，视为与上次路径相同并跳过重复预处理。
+    fsm.globalpath_same_tolerance: 0.02
+    fsm.planning_horizon: 7.0      # 局部目标的前视距离，单位：米；直接决定每次局部规划向前规划多远。
+    fsm.emergency_time: 1.0
+    fsm.fail_safe: true
+    fsm.max_replan_fail_count: 3       # 连续普通规划失败达到3次后发布原地停止路径；保留当前任务并继续重试。
+    # 是否给输入全局路径的Z坐标增加机体高度。
+    fsm.global_path_add_body_height: false
+    # 增加的机体高度，单位：米。
+    grid_map.body_height: 0.5
+
+    # 全局路径预处理：沿原折线按累计路径长度重采样。
+    # 前面严格使用设定间距，末尾不足一个间距时与前一段合并后平均拆成最后两段。
+    global_path.resampled_point_distance: 0.20
+    # false为有明确终点的开放路径；true为首尾连接的闭环巡检路径。
+    global_path.closed_loop: false
+    # 闭环时0表示无限巡检；大于0表示完成指定圈数后停止。
+    global_path.loop_count: 0
+    global_path.goal_progress_tolerance: 0.20  # 到开放路径终点时允许的剩余弧长，单位：米。
+    global_path.goal_position_tolerance: 0.20  # 完成任务时距离真实终点/闭环接缝的容差，单位：米。
+    global_path.goal_speed_tolerance: 0.10     # 完成任务时允许的实际速度上限，单位：m/s。
+    global_path.progress_search_backward_distance: 0.40  # 投影时向已确认进度后方搜索的弧长窗口。
+    global_path.progress_search_forward_distance: 2.00   # 投影时向已确认进度前方搜索的弧长窗口。
+    global_path.progress_max_lateral_distance: 1.00      # 位置到候选路径段的最大横向距离。
+    global_path.progress_max_heading_error_deg: 80.0     # 机身前向与路径切向允许的最大夹角。
+    global_path.progress_max_jump_distance: 0.80         # 单次确认允许的最大路径进度跳变量。
+    global_path.progress_backward_tolerance: 0.10        # 定位抖动允许的候选回退量；确认进度不倒退。
+    global_path.progress_displacement_scale: 2.0         # 真实位移换算为允许进度增量的倍率。
+    global_path.progress_displacement_slack: 0.05        # 吸收定位噪声的额外进度余量，单位：米。
+    global_path.loop_seam_distance: 0.50                 # 首次定位时禁止误吸附到闭环末端的接缝保护距离。
+    global_path.mapping_max_guide_progress_ratio: 1.50   # 局部路径每实际前进1m，映射最多允许在有序guide上前进的弧长倍率。
+    global_path.mapping_forward_slack: 0.10              # 局部路径至guide有序映射的前向容差，单位：米。
+    global_path.mapping_max_lateral_distance: 1.00      # 最终B样条采样点到对应有序guide的最大距离，单位：米。
+    # 当前位置偏离全局路径时，沿原路径向前渐变合流，避免A点直接硬接progress点。
+    global_path.merge_enabled: true
+    global_path.merge_min_forward_distance: 0.50         # BC最小值，单位：米；小偏差也至少用0.5m完成转向。
+    global_path.merge_lateral_distance_scale: 1.0        # 初始BC相对AB水平距离的倍率。
+    global_path.merge_max_forward_distance: 2.0          # 曲率超限时允许扩展到的最大BC，单位：米。
+    global_path.merge_max_curvature: 2000000.0                 # 合流段最大XY几何曲率，单位：rad/m。
+
+    # 局部目标点被占据时，按7m、6m……方式逐级缩短前视距离。
+    local_target.adaptive_backoff_enabled: true
+    local_target.adaptive_backoff_step: 1.0
+    local_target.minimum_lookahead_distance: 1.0
+
+    # 独立三维直通走廊；使用原始占据体素，不复用双圆柱膨胀尺寸。
+    direct_corridor.enabled: true
+    direct_corridor.left_width: 0.50
+    direct_corridor.right_width: 0.50
+    direct_corridor.up_height: 0.30
+    direct_corridor.down_height: 0.30
+    direct_corridor.resolution: 0.05
+    direct_corridor.unknown_is_obstacle: false
+    direct_corridor.clear_confirm_count: 3
+    # 直通B样条在合流结束C点之后相对有序参考段的生成目标偏差，单位：米。
+    # 超限时增强参考约束或退化为高贴合参考路径，不再仅凭该偏差直接判定规划失败。
+    direct_corridor.max_reference_path_deviation: 0.30
+
+    # 最终避障B样条中心线相对A*复合guide允许的最大有序偏差，单位：米。
+    # A*规划期使用同一数值扩张方向无关扫掠包络，最终轨迹再按此值硬验收。
+    # 避障路径丝滑度，整数0～10：0最贴合原全局路径，5为当前默认效果，
+    # 9为最柔和的完整参考段模式，10恢复旧版“当前位置+局部目标”双点模式。
+    avoidance.smoothness_level_0_to_10: 10
+    avoidance.max_composite_guide_deviation: 0.15
+    # false：A*只提供避障方向，整段B样条共同平滑，转弯更柔和；
+    # true：强制B样条精确跟随A*复合折线，防偏离更强，但转弯容易尖锐。
+    avoidance.use_exact_composite_guide: false
+    # 单次A*搜索允许的最长计算时间，单位：秒；超时后本轮规划安全失败。
+    avoidance.a_star_time_limit: 0.50
+    # A*状态网格间距，单位：米；只降低搜索节点数，地图和最终碰撞检查仍为5cm。
+    avoidance.a_star_search_resolution: 0.10
+
+    manager.max_vel: 0.75                 # 规划管理层采用的目标最大速度，单位：m/s；用于初始轨迹时间估计和局部目标计算。0.75
+    manager.max_acc: 0.5                  # 规划管理层采用的目标最大加速度，单位：m/s² ；也用于静止起步方向约束。
+    manager.max_jerk: 4.0                 # 最大jerk配置，单位：m/s³；当前代码仅加载保存，尚未用于优化代价或最终可行性判定。
+    manager.control_points_distance: 0.2  # 初始轨迹采样及B样条控制点生成的目标空间间距，单位：米；越小点越密、计算量越大。
+    manager.feasibility_tolerance: 0.5    # B样条可行性检查的相对容差；0.5表示达到速度/加速度设定上限的1.5倍前不触发时间重分配。
+    manager.planning_horizon: 7.0  # 初始路径长度合理性检查的参考距离，单位：米；不直接决定局部目标位置。
+
+    optimization.lambda_smooth: 5.0       # 平滑（jerk）代价权重；当前避障分支整段参与优化，5.0用于把转向铺开，减少突然转弯。
+    optimization.lambda_collision: 1.0    # 碰撞/障碍距离代价权重；越大越强烈地把控制点推离障碍物。
+    optimization.lambda_feasibility: 0.1  # 速度和加速度超限代价权重；越大越强调轨迹的动力学可执行性。
+    optimization.lambda_fitness: 1.0      # 精细优化阶段的参考轨迹贴合权重；越大越不愿偏离精细优化前的参考轨迹。
+    optimization.lambda_reference_path: 1.0  # 回弹优化阶段贴合完整有序全局参考段的权重；保留足够自由度平滑A*折线。
+    optimization.dist0: 0.4               # 控制点相对膨胀障碍边界的期望安全距离，单位：米；越大绕障越保守，不是机器狗宽度。0.2
+    optimization.max_vel: 0.75            # 优化器速度代价采用的单轴速度上限，单位：m/s。
+    optimization.vel_tolerance: 1.0       # 最终轨迹检查允许的额外速度余量，单位：m/s；当前与manager.max_vel合计为1.75m/s。0.75
+    optimization.max_acc: 0.5             # 优化器加速度代价采用的单轴加速度上限，单位：m/s²。
+    optimization.acc_tolerance: 1.0       # 最终轨迹检查允许的额外加速度余量，单位：m/s²；当前与manager.max_acc合计为1.50m/s²。
+    optimization.order: 3                 # B样条次数；3表示三次（cubic）B样条，不能脱离相关代码单独随意修改。

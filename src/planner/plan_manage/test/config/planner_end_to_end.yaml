@@ -1,0 +1,87 @@
+scan_planner_node:
+  ros__parameters:
+    use_sim_time: false
+
+    fsm.navi_mode: 3
+    fsm.exec_frequency: 100.0
+    fsm.safety_check_frequency: 20.0
+    fsm.failure_retry_wait_time: 0.10
+    fsm.min_time_between_replans: 0.10
+    fsm.max_time_between_replans: 100.0
+
+    topics.body_odom: "/scan_planner_test/odom"
+    topics.sensor_odom: "/scan_planner_test/odom"
+    topics.point_cloud: "/scan_planner_test/cloud"
+    topics.global_path: "/scan_planner_test/global_path"
+    topics.local_path: "/scan_planner_test/local_path"
+    topics.bspline: "/scan_planner_test/bspline"
+
+    frames.planning: "map_frame"
+    frames.reference_path: "map_frame"
+    frames.body_odom: "map_frame"
+    frames.sensor_odom: "map_frame"
+    frames.point_cloud: "map_frame"
+    frames.strict_check: true
+
+    grid_map.sensor_type: "lidar"
+    grid_map.frame_id: "map_frame"
+    grid_map.cloud_is_world: true
+    grid_map.need_extrinsic: false
+    grid_map.resolution: 0.10
+    grid_map.sliding_map_size_x: 24.0
+    grid_map.sliding_map_size_y: 24.0
+    grid_map.sliding_map_size_z: 4.0
+    grid_map.local_update_range_x: 12.0
+    grid_map.local_update_range_y: 12.0
+    grid_map.local_update_range_z: 2.0
+    grid_map.map_sliding_en: false
+    grid_map.occupancy_frame_history_count: 2
+    grid_map.double_cylinder_radius: 0.15
+    grid_map.double_cylinder_offset: 0.10
+    grid_map.max_ray_length: 20.0
+    grid_map.update_frequency: 40.0
+    visualization.grid_map_frequency: 2.0
+
+    global_path.merge_enabled: true
+    global_path.merge_min_forward_distance: 0.50
+    global_path.merge_lateral_distance_scale: 1.0
+    global_path.merge_max_forward_distance: 2.0
+    global_path.merge_max_curvature: 2.0
+
+    direct_corridor.enabled: true
+    direct_corridor.left_width: 0.25
+    direct_corridor.right_width: 0.25
+    direct_corridor.up_height: 0.25
+    direct_corridor.down_height: 0.25
+    direct_corridor.resolution: 0.10
+    direct_corridor.unknown_is_obstacle: false
+    direct_corridor.clear_confirm_count: 1
+    direct_corridor.max_reference_path_deviation: 0.15
+
+    avoidance.smoothness_level_0_to_10: 9
+    avoidance.max_composite_guide_deviation: 0.20
+    avoidance.a_star_time_limit: 1.0
+    avoidance.a_star_search_resolution: 0.10
+
+    motion.use_odom_velocity: true
+    motion.use_position_velocity_fallback: true
+    motion.start_confirm_time: 0.05
+    motion.stop_confirm_time: 0.05
+    motion.velocity_filter_alpha: 1.0
+    motion.acceleration_filter_alpha: 1.0
+    motion.max_valid_speed: 2.0
+    motion.max_valid_acceleration: 5.0
+    motion.odom_timeout: 1.0
+
+    local_path.publish: true
+    local_path.sample_dt: 0.05
+    local_path.force_body_direction_at_start: true
+    local_path.collision_check_max_spatial_step: 0.20
+    local_path.collision_check_max_temporal_step: 0.20
+    local_path.final_collision_corridor_enabled: true
+    local_path.final_collision_corridor_left: 0.20
+    local_path.final_collision_corridor_right: 0.20
+    local_path.final_collision_corridor_up: 0.20
+    local_path.final_collision_corridor_down: 0.20
+    local_path.final_collision_corridor_resolution: 0.05
+    visualization.use_rviz: false

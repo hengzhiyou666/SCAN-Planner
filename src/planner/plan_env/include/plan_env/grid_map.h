@@ -4,16 +4,21 @@
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <algorithm>
+#include <cstddef>
 #include <cv_bridge/cv_bridge.h>
 #include <cmath>
+#include <deque>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <nav_msgs/msg/odometry.hpp>
 #include <queue>
 #include <rclcpp/rclcpp.hpp>
 #include <rmw/qos_profiles.h>
+#include <string>
 #include <tuple>
+#include <vector>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -80,6 +85,7 @@ struct MappingParameters {
   double prob_hit_log_, prob_miss_log_, clamp_min_log_, clamp_max_log_,
       min_occupancy_log_;                   // logit of occupancy probability
   double min_ray_length_, max_ray_length_;  // range of doing raycasting
+  int occupancy_frame_history_count_;
 
   /* visualization and computation time display */
   double vis_height_, ground_height_;
@@ -121,7 +127,7 @@ struct MappingData {
   bool occ_need_update_;
   bool use_cloud_update_;
   bool has_first_depth_;
-  bool has_ray_pose_, has_cloud_;
+  bool has_ray_pose_, has_cloud_, has_first_occupancy_update_;
 
   // depth image projected point cloud
 
@@ -134,6 +140,8 @@ struct MappingData {
   vector<char> flag_traverse_, flag_rayend_;
   char raycast_num_;
   queue<Eigen::Vector3i> cache_voxel_;
+  std::deque<std::vector<Eigen::Vector3i>> recent_occupied_frames_;
+  std::vector<Eigen::Vector3i> recent_occupied_union_;
 
   // range of updating grid
 
@@ -147,16 +155,82 @@ struct MappingData {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
-class GridMap {
+class class4_GridMap3D {
 public:
-  GridMap() {}
-  ~GridMap() {}
+  class4_GridMap3D() {}
+  ~class4_GridMap3D() {}
 
   enum { INVALID_IDX = -10000 };
+
+  enum class RawVoxelState {
+    FREE,
+    OCCUPIED,
+    UNKNOWN,
+    OUTSIDE,
+  };
+
+  struct DirectCorridorParams {
+    bool enabled{true};
+    double left_width{0.5};
+    double right_width{0.5};
+    double up_height{0.3};
+    double down_height{0.3};
+    double resolution{0.05};
+    bool unknown_is_obstacle{true};
+  };
+
+  struct DirectCorridorBlockedSample {
+    // 沿传入中心线从起点累计的距离，单位：米。
+    double path_s{0.0};
+    std::size_t path_sample_index{0};
+    Eigen::Vector3d center_position{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d blocked_position{Eigen::Vector3d::Zero()};
+    RawVoxelState blocked_state{RawVoxelState::FREE};
+  };
+
+  struct DirectCorridorBlockedInterval {
+    // 区间两端是阻塞段前、后的已确认安全中心点；若阻塞一直延伸到路径
+    // 起点或终点，对应has_*_anchor为false，避障规划必须按不可安全接回处理。
+    double entry_path_s{0.0};
+    double exit_path_s{0.0};
+    Eigen::Vector3d entry_anchor{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d exit_anchor{Eigen::Vector3d::Zero()};
+    bool has_entry_anchor{false};
+    bool has_exit_anchor{false};
+    std::vector<DirectCorridorBlockedSample> blocked_samples;
+  };
+
+  struct DirectCorridorResult {
+    bool clear{false};
+    bool valid{false};
+    Eigen::Vector3d blocked_position{Eigen::Vector3d::Zero()};
+    RawVoxelState blocked_state{RawVoxelState::FREE};
+    // Zero-based centerline sample index; max() means no obstruction was found.
+    std::size_t path_sample_index{std::numeric_limits<std::size_t>::max()};
+    std::vector<DirectCorridorBlockedInterval> blocked_intervals;
+    std::string message;
+  };
+
+  struct DirectCorridorCrossSectionResult {
+    bool clear{false};
+    bool valid{false};
+    bool inflated_collision{false};
+    Eigen::Vector3d blocked_position{Eigen::Vector3d::Zero()};
+    RawVoxelState blocked_state{RawVoxelState::FREE};
+  };
 
   // occupancy map management
   void resetBuffer();
   void resetBuffer(Eigen::Vector3d min, Eigen::Vector3d max);
+  /**
+   * @brief 用一帧世界坐标点更新“最近N帧并集”原始占据地图。
+   *
+   * 同一帧落入同一体素的点只计一次。加入新帧后自动丢弃超过
+   * grid_map.occupancy_frame_history_count 的最老帧，并同步更新膨胀层。
+   */
+  void updateRecentOccupancyFrame(
+      const std::vector<Eigen::Vector3d>& occupied_points);
+  int getOccupancyFrameHistoryCount() const;
 
   inline void posToIndex(const Eigen::Vector3d& pos, Eigen::Vector3i& id);
   inline void indexToPos(const Eigen::Vector3i& id, Eigen::Vector3d& pos);
@@ -170,12 +244,71 @@ public:
   inline int getOccupancy(Eigen::Vector3d pos);
   inline int getOccupancy(Eigen::Vector3i id);
   inline int getInflateOccupancy(Eigen::Vector3d pos, double yaw);
+  inline double getDoubleCylinderOffset() const;
 
   inline void boundIndex(Eigen::Vector3i& id);
   inline bool isUnknown(const Eigen::Vector3i& id);
   inline bool isUnknown(const Eigen::Vector3d& pos);
   inline bool isKnownFree(const Eigen::Vector3i& id);
   inline bool isKnownOccupied(const Eigen::Vector3i& id);
+
+  RawVoxelState queryRawVoxel(const Eigen::Vector3d& position) const;
+  DirectCorridorCrossSectionResult checkDirectCorridorCrossSection(
+      const Eigen::Vector3d& center,
+      double yaw,
+      const DirectCorridorParams& params) const;
+  /**
+   * @brief 检查以当前位置为球心的原始占据体素近障保护区。
+   *
+   * 使用体素AABB与球体的精确相交关系；只有OCCUPIED阻塞。UNKNOWN、
+   * 地图外部分以及完全位于物理地面以下的空间均忽略。
+   */
+  DirectCorridorCrossSectionResult checkRawOccupiedSphere(
+      const Eigen::Vector3d& center, double radius) const;
+  /**
+   * @brief Conservatively checks a yaw-independent raw-voxel safety envelope.
+   *
+   * The horizontal footprint is a disk centered at @p center with radius
+   * max(left_width, right_width) + centerline_deviation_margin.  The vertical
+   * interval extends down_height/up_height by the same additional margin.
+   * Occupied and outside voxels always block the envelope; unknown voxels
+   * follow DirectCorridorParams::unknown_is_obstacle.  Samples below the
+   * configured physical ground height are ignored, matching checkDirectCorridor.
+   * It also checks the arbitrary-yaw union of the front/rear inflated-cylinder
+   * centers inside a horizontal disk of radius double_cylinder_offset plus the
+   * supplied deviation margin. The inflation layer already owns obstacle-side
+   * vertical inflation; the possible centerline displacement is nevertheless
+   * swept over center.z() +/- the supplied deviation and discretization terms.
+   * Voxel membership offsets are cached by geometry and center-to-grid phase.
+   */
+  DirectCorridorCrossSectionResult checkDirectCorridorSafetyEnvelope(
+      const Eigen::Vector3d& center,
+      const DirectCorridorParams& params,
+      double centerline_deviation_margin,
+      double discretization_epsilon = 1e-9) const;
+  /**
+   * @brief Checks the inflated front/rear body centers at one orientation.
+   *
+   * The inflation buffer already contains each cylinder's physical radius.
+   * This method therefore sweeps a horizontal disk and vertical interval of
+   * @p extra_margin around the two centers selected by @p yaw. It is intended
+   * to cover bounded translation and heading-induced cylinder-center motion
+   * between adjacent trajectory samples without taking the arbitrary-yaw
+   * union. Any overlap with occupied inflate voxels or the continuous map
+   * boundary fails closed.
+   */
+  DirectCorridorCrossSectionResult checkOrientedInflatedBodySafetyEnvelope(
+      const Eigen::Vector3d& center,
+      double yaw,
+      double extra_margin) const;
+  DirectCorridorCrossSectionResult checkOrientedInflatedBodySafetyEnvelope(
+      const Eigen::Vector3d& center,
+      double yaw,
+      double horizontal_margin,
+      double vertical_margin) const;
+  DirectCorridorResult checkDirectCorridor(
+      const std::vector<Eigen::Vector3d>& path,
+      const DirectCorridorParams& params) const;
 
   void initMap(rclcpp::Node* node);
 
@@ -190,12 +323,14 @@ public:
 
   bool hasDepthObservation();
   bool odomValid();
+  bool inputReady();
+  void resetInputReadiness();
   void getRegion(Eigen::Vector3d& ori, Eigen::Vector3d& size);
   inline double getResolution();
   Eigen::Vector3d getOrigin();
   int getVoxelNum();
 
-  typedef std::shared_ptr<GridMap> Ptr;
+  typedef std::shared_ptr<class4_GridMap3D> Ptr;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
@@ -209,6 +344,8 @@ private:
   void sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   void slidingMapFrameCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& img);
+  bool validateFrame(const std::string& actual_frame, const std::string& expected_frame,
+                     const char* input_name) const;
 
   // update occupancy by raycasting
   void updateOccupancyCallback();
@@ -228,6 +365,7 @@ private:
   void updateSlidingMap(const Eigen::Vector3d& center);
   void updateMapBoundaryFromIndex();
   void resetAllMapData();
+  void clearRecentOccupancyHistory();
   void resetCellByAddress(int addr);
   void resetCellByAddressForSliding(int addr, const std::vector<char>& clear_mask);
   void hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const;
@@ -249,6 +387,12 @@ private:
   typedef shared_ptr<message_filters::Synchronizer<SyncPolicyImagePose>> SynchronizerImagePose;
 
   rclcpp::Node* node_{nullptr};
+  std::string body_pose_topic_, sensor_pose_topic_, cloud_topic_, depth_topic_;
+  std::string occupancy_topic_, occupancy_inflate_topic_, sliding_map_bbox_topic_;
+  std::string unknown_topic_, depth_cloud_topic_, sensor_pose_extrinsic_topic_;
+  std::string expected_body_odom_frame_, expected_sensor_odom_frame_;
+  std::string expected_point_cloud_frame_, expected_depth_frame_;
+  bool strict_frame_check_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   shared_ptr<message_filters::Subscriber<sensor_msgs::msg::Image>> depth_sub_;
   shared_ptr<message_filters::Subscriber<nav_msgs::msg::Odometry>> depth_pose_sub_;
@@ -274,31 +418,31 @@ private:
 /* ============================== definition of inline function
  * ============================== */
 
-inline int GridMap::toAddress(const Eigen::Vector3i& id) {
+inline int class4_GridMap3D::toAddress(const Eigen::Vector3i& id) {
   return getLocalIndex(id(0), 0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) +
          getLocalIndex(id(1), 1) * mp_.map_voxel_num_(2) + getLocalIndex(id(2), 2);
 }
 
-inline int GridMap::toAddress(int& x, int& y, int& z) {
+inline int class4_GridMap3D::toAddress(int& x, int& y, int& z) {
   return getLocalIndex(x, 0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) +
          getLocalIndex(y, 1) * mp_.map_voxel_num_(2) + getLocalIndex(z, 2);
 }
 
-inline int GridMap::getLocalIndex(int id, int dim) const {
+inline int class4_GridMap3D::getLocalIndex(int id, int dim) const {
   int local_id = id % mp_.map_voxel_num_(dim);
   if (local_id < 0) local_id += mp_.map_voxel_num_(dim);
   return local_id;
 }
 
-inline int GridMap::toAddressLocal(const Eigen::Vector3i& id_l) const {
+inline int class4_GridMap3D::toAddressLocal(const Eigen::Vector3i& id_l) const {
   return id_l(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) + id_l(1) * mp_.map_voxel_num_(2) + id_l(2);
 }
 
-inline int GridMap::toAddressLocal(int x, int y, int z) const {
+inline int class4_GridMap3D::toAddressLocal(int x, int y, int z) const {
   return x * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) + y * mp_.map_voxel_num_(2) + z;
 }
 
-inline void GridMap::boundIndex(Eigen::Vector3i& id) {
+inline void class4_GridMap3D::boundIndex(Eigen::Vector3i& id) {
   Eigen::Vector3i id1;
   id1(0) = max(min(id(0), mp_.map_bound_max_idx_(0)), mp_.map_bound_min_idx_(0));
   id1(1) = max(min(id(1), mp_.map_bound_max_idx_(1)), mp_.map_bound_min_idx_(1));
@@ -306,19 +450,19 @@ inline void GridMap::boundIndex(Eigen::Vector3i& id) {
   id = id1;
 }
 
-inline bool GridMap::isUnknown(const Eigen::Vector3i& id) {
+inline bool class4_GridMap3D::isUnknown(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
   return md_.occupancy_buffer_[toAddress(id1)] < mp_.clamp_min_log_ - 1e-3;
 }
 
-inline bool GridMap::isUnknown(const Eigen::Vector3d& pos) {
+inline bool class4_GridMap3D::isUnknown(const Eigen::Vector3d& pos) {
   Eigen::Vector3i idc;
   posToIndex(pos, idc);
   return isUnknown(idc);
 }
 
-inline bool GridMap::isKnownFree(const Eigen::Vector3i& id) {
+inline bool class4_GridMap3D::isKnownFree(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
   int adr = toAddress(id1);
@@ -328,7 +472,7 @@ inline bool GridMap::isKnownFree(const Eigen::Vector3i& id) {
   return md_.occupancy_buffer_[adr] >= mp_.clamp_min_log_ && md_.occupancy_buffer_inflate_[adr] == 0;
 }
 
-inline bool GridMap::isKnownOccupied(const Eigen::Vector3i& id) {
+inline bool class4_GridMap3D::isKnownOccupied(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
   int adr = toAddress(id1);
@@ -336,7 +480,7 @@ inline bool GridMap::isKnownOccupied(const Eigen::Vector3i& id) {
   return md_.occupancy_buffer_inflate_[adr] == 1;
 }
 
-inline void GridMap::setOccupied(Eigen::Vector3d pos) {
+inline void class4_GridMap3D::setOccupied(Eigen::Vector3d pos) {
   if (!isInMap(pos)) return;
 
   Eigen::Vector3i id;
@@ -345,7 +489,7 @@ inline void GridMap::setOccupied(Eigen::Vector3d pos) {
   applyOccupancyUpdate(id, mp_.clamp_max_log_);
 }
 
-inline void GridMap::setOccupancy(Eigen::Vector3d pos, double occ) {
+inline void class4_GridMap3D::setOccupancy(Eigen::Vector3d pos, double occ) {
   if (occ != 1 && occ != 0) {
     cout << "occ value error!" << endl;
     return;
@@ -359,7 +503,7 @@ inline void GridMap::setOccupancy(Eigen::Vector3d pos, double occ) {
   applyOccupancyUpdate(id, occ > 0.5 ? mp_.clamp_max_log_ : mp_.clamp_min_log_);
 }
 
-inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
+inline int class4_GridMap3D::getOccupancy(Eigen::Vector3d pos) {
   if (!isInMap(pos)) return -1;
 
   Eigen::Vector3i id;
@@ -368,7 +512,7 @@ inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
   return md_.occupancy_buffer_[toAddress(id)] > mp_.min_occupancy_log_ ? 1 : 0;
 }
 
-inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
+inline int class4_GridMap3D::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
   Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
   Eigen::Vector3d front = pos + mp_.double_cylinder_offset_ * heading;
   Eigen::Vector3d rear = pos - mp_.double_cylinder_offset_ * heading;
@@ -379,7 +523,11 @@ inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
   return getInflateOccupancyFromBuffer(rear, md_.occupancy_buffer_inflate_);
 }
 
-inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer) {
+inline double class4_GridMap3D::getDoubleCylinderOffset() const {
+  return std::abs(mp_.double_cylinder_offset_);
+}
+
+inline int class4_GridMap3D::getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer) {
   if (!isInMap(pos)) return -1;
 
   Eigen::Vector3i id;
@@ -388,14 +536,16 @@ inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std
   return int(buffer[toAddress(id)]);
 }
 
-inline int GridMap::getOccupancy(Eigen::Vector3i id) {
+inline int class4_GridMap3D::getOccupancy(Eigen::Vector3i id) {
   if (!isInMap(id))
     return -1;
 
   return md_.occupancy_buffer_[toAddress(id)] > mp_.min_occupancy_log_ ? 1 : 0;
 }
 
-inline bool GridMap::isInMap(const Eigen::Vector3d& pos) {
+inline bool class4_GridMap3D::isInMap(const Eigen::Vector3d& pos) {
+  if (!pos.allFinite()) return false;
+
   if (pos(0) < mp_.map_min_boundary_(0) + 1e-4 || pos(1) < mp_.map_min_boundary_(1) + 1e-4 ||
       pos(2) < mp_.map_min_boundary_(2) + 1e-4) {
     // cout << "less than min range!" << endl;
@@ -408,7 +558,7 @@ inline bool GridMap::isInMap(const Eigen::Vector3d& pos) {
   return true;
 }
 
-inline bool GridMap::isInMap(const Eigen::Vector3i& idx) {
+inline bool class4_GridMap3D::isInMap(const Eigen::Vector3i& idx) {
   if (idx(0) < mp_.map_bound_min_idx_(0) || idx(1) < mp_.map_bound_min_idx_(1) ||
       idx(2) < mp_.map_bound_min_idx_(2)) {
     return false;
@@ -420,15 +570,15 @@ inline bool GridMap::isInMap(const Eigen::Vector3i& idx) {
   return true;
 }
 
-inline void GridMap::posToIndex(const Eigen::Vector3d& pos, Eigen::Vector3i& id) {
+inline void class4_GridMap3D::posToIndex(const Eigen::Vector3d& pos, Eigen::Vector3i& id) {
   for (int i = 0; i < 3; ++i) id(i) = floor(pos(i) * mp_.resolution_inv_);
 }
 
-inline void GridMap::indexToPos(const Eigen::Vector3i& id, Eigen::Vector3d& pos) {
+inline void class4_GridMap3D::indexToPos(const Eigen::Vector3i& id, Eigen::Vector3d& pos) {
   for (int i = 0; i < 3; ++i) pos(i) = (id(i) + 0.5) * mp_.resolution_;
 }
 
-inline void GridMap::inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts) {
+inline void class4_GridMap3D::inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts) {
 
   /* ---------- + shape inflate ---------- */
   // for (int x = -step; x <= step; ++x)
@@ -462,6 +612,6 @@ inline void GridMap::inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, in
     }
 }
 
-inline double GridMap::getResolution() { return mp_.resolution_; }
+inline double class4_GridMap3D::getResolution() { return mp_.resolution_; }
 
 #endif

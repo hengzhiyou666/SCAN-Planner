@@ -11,11 +11,15 @@
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#if __has_include(<tf2/utils.hpp>)
 #include <tf2/utils.hpp>
+#else
+#include <tf2/utils.h>
+#endif
 
 #include "bspline_opt/uniform_bspline.h"
 
-namespace scan_planner
+namespace codegroup_scanplanner
 {
 class ClosedLoopController : public rclcpp::Node
 {
@@ -177,12 +181,12 @@ private:
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
 };
-}  // namespace scan_planner
+}  // namespace codegroup_scanplanner
 
 int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<scan_planner::ClosedLoopController>());
+  rclcpp::spin(std::make_shared<codegroup_scanplanner::ClosedLoopController>());
   rclcpp::shutdown();
   return 0;
 }
